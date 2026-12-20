@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useDialog } from "../hooks/useDialog";
 import type { History } from "../types";
 import type { ArtistAliases } from "../lib/edits";
 import { sortedEntries } from "../lib/history";
@@ -39,17 +40,29 @@ export function HistoryDrawer({ open, history, aliases = {}, onClose, onRemove, 
     const [query, setQuery] = useState("");
     const [confirming, setConfirming] = useState(false);
 
+    const dialog = useRef<HTMLElement>(null);
+    const ids = useId();
+    const tabId = (t: Tab) => `${ids}-tab-${t}`;
+    const panelId = `${ids}-panel`;
+    useDialog(dialog, open, onClose);
+
     useEffect(() => {
-        if (!open) {
-            setConfirming(false);
-            return;
-        }
-        const onKey = (e: KeyboardEvent) => {
-            if (e.key === "Escape") onClose();
-        };
-        document.addEventListener("keydown", onKey);
-        return () => document.removeEventListener("keydown", onKey);
-    }, [open, onClose]);
+        if (!open) setConfirming(false);
+    }, [open]);
+
+    const TABS: Tab[] = ["downloads", "artists"];
+    const onTabKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+        const i = TABS.indexOf(tab);
+        let next: Tab | undefined;
+        if (e.key === "ArrowRight") next = TABS[(i + 1) % TABS.length];
+        else if (e.key === "ArrowLeft") next = TABS[(i - 1 + TABS.length) % TABS.length];
+        else if (e.key === "Home") next = TABS[0];
+        else if (e.key === "End") next = TABS[TABS.length - 1];
+        if (!next) return;
+        e.preventDefault();
+        setTab(next);
+        document.getElementById(tabId(next))?.focus();
+    };
 
     const q = query.trim().toLowerCase();
     const entries = useMemo(
@@ -74,42 +87,59 @@ export function HistoryDrawer({ open, history, aliases = {}, onClose, onRemove, 
     return (
         <>
             <div className={`scrim ${open ? "is-open" : ""}`} onClick={onClose} aria-hidden />
-            <aside className={`drawer ${open ? "is-open" : ""}`} aria-label="Histórico" inert={!open}>
+            <aside
+                ref={dialog}
+                className={`drawer ${open ? "is-open" : ""}`}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={`${ids}-title`}
+                tabIndex={-1}
+                inert={!open}
+            >
                 <header className="drawer-head">
                     <div>
-                        <h2>Histórico</h2>
+                        <h2 id={`${ids}-title`}>Histórico</h2>
                         <p>
                             {tab === "downloads"
                                 ? "Faixas baixadas vêm desmarcadas ao carregar uma playlist."
                                 : "Artistas renomeados são aplicados a todas as faixas deles."}
                         </p>
                     </div>
-                    <button type="button" className="btn-icon" aria-label="Fechar histórico" onClick={onClose}>
+                    <button type="button" className="btn-icon" aria-label="Fechar histórico" onClick={onClose} data-autofocus>
                         <IconX />
                     </button>
                 </header>
 
-                <div className="segmented drawer-tabs" role="tablist" aria-label="Seção">
+                <div className="segmented drawer-tabs" role="tablist" aria-label="Seção do histórico">
                     <button
                         type="button"
                         role="tab"
+                        id={tabId("downloads")}
                         aria-selected={tab === "downloads"}
+                        aria-controls={panelId}
+                        tabIndex={tab === "downloads" ? 0 : -1}
                         className={tab === "downloads" ? "is-active" : ""}
                         onClick={() => setTab("downloads")}
+                        onKeyDown={onTabKey}
                     >
                         Baixadas <span className="count">{total}</span>
                     </button>
                     <button
                         type="button"
                         role="tab"
+                        id={tabId("artists")}
                         aria-selected={tab === "artists"}
+                        aria-controls={panelId}
+                        tabIndex={tab === "artists" ? 0 : -1}
                         className={tab === "artists" ? "is-active" : ""}
                         onClick={() => setTab("artists")}
+                        onKeyDown={onTabKey}
                     >
                         Artistas renomeados <span className="count">{aliasTotal}</span>
                     </button>
                 </div>
 
+                <div className="drawer-panel" role="tabpanel" id={panelId} aria-labelledby={tabId(tab)}>
                 {showSearch && (
                     <label className="search">
                         <IconSearch />
@@ -172,6 +202,8 @@ export function HistoryDrawer({ open, history, aliases = {}, onClose, onRemove, 
                         ))}
                     </ul>
                 )}
+
+                </div>
 
                 {tab === "downloads" && total > 0 && (
                     <footer className="drawer-foot">
