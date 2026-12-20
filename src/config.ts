@@ -92,6 +92,8 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             /** Faixas lidas de uma playlist. 0 = sem limite. */
             maxPlaylistItems: int(env, "MAX_PLAYLIST_ITEMS", 0, { min: 0 }),
             maxConcurrentJobs: int(env, "MAX_CONCURRENT_JOBS", 2, { min: 1 }),
+            /** Downloads esperando na fila quando todos os slots estão ocupados. 0 = recusa na hora (503). */
+            maxQueuedJobs: int(env, "MAX_QUEUED_JOBS", 10, { min: 0, max: 1000 }),
             /** Requisições por IP por janela em /api/playlist e /api/download. 0 desativa. */
             rateLimitPerWindow: int(env, "RATE_LIMIT_MAX", isProd ? 20 : 0, { min: 0 }),
             rateLimitWindowMinutes: int(env, "RATE_LIMIT_WINDOW_MINUTES", 15, { min: 1 }),
