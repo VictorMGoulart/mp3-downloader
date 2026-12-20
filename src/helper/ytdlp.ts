@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { config, resolveCookiesFile, type AppConfig } from "../config";
+import { ProcessPool, poolLimits, type ProcessKind } from "./processPool";
 
 /**
  * Camada única de acesso ao binário do yt-dlp:
@@ -40,29 +41,18 @@ export function buildArgs(
     return [...buildCommonArgs(cfg, cookies), ...specific, "--", ...(Array.isArray(urls) ? urls : [urls])];
 }
 
-// ---------- Semáforo simples ----------
-class Semaphore {
-    private queue: (() => void)[] = [];
-    private active = 0;
-    constructor(private readonly max: number) {}
-
-    async acquire(): Promise<() => void> {
-        if (this.active >= this.max) await new Promise<void>((r) => this.queue.push(r));
-        this.active++;
-        let released = false;
-        return () => {
-            if (released) return;
-            released = true;
-            this.active--;
-            this.queue.shift()?.();
-        };
-    }
-}
-
-// Downloads + listagens + buscas compartilham o mesmo limite de processos.
-const processLimit = new Semaphore(
-    Math.max(config.limits.maxConcurrentJobs * config.ytdlp.downloadConcurrency, config.ytdlp.topicLookupConcurrency) + 1
+// ---------- Limite de processos ----------
+// Duas filas (downloads com prioridade; metadados/listagem) e um teto global — ver processPool.ts.
+const processPool = new ProcessPool(
+    poolLimits({
+        maxConcurrentJobs: config.limits.maxConcurrentJobs,
+        downloadConcurrency: config.ytdlp.downloadConcurrency,
+        topicLookupConcurrency: config.ytdlp.topicLookupConcurrency,
+        maxProcesses: config.ytdlp.maxProcesses,
+    })
 );
+
+export const processPoolStats = () => processPool.stats();
 
 export type RunOptions = {
     timeoutMs: number;
@@ -70,6 +60,8 @@ export type RunOptions = {
     onStderrLine?: (line: string) => void;
     /** Cancela (mata o processo) quando abortado — ex.: cliente fechou a conexão. */
     signal?: AbortSignal;
+    /** Fila do processo: "download" tem prioridade sobre "metadata" (padrão). */
+    kind?: ProcessKind;
 };
 
 export type RunResult = { code: number | null; stderr: string; timedOut: boolean; aborted?: boolean };
@@ -77,7 +69,7 @@ export type RunResult = { code: number | null; stderr: string; timedOut: boolean
 /** Executa o yt-dlp, entregando stdout linha a linha. Nunca usa shell. */
 export async function runYtDlp(args: string[], opts: RunOptions): Promise<RunResult> {
     if (opts.signal?.aborted) return { code: null, stderr: "", timedOut: false, aborted: true };
-    const release = await processLimit.acquire();
+    const release = await processPool.acquire(opts.kind ?? "metadata");
     try {
         if (opts.signal?.aborted) return { code: null, stderr: "", timedOut: false, aborted: true };
         return await new Promise<RunResult>((resolve, reject) => {

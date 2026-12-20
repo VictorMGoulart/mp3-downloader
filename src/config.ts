@@ -124,6 +124,8 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             downloadTimeoutMs: int(env, "YTDLP_DOWNLOAD_TIMEOUT_MS", 600_000, { min: 10_000 }),
             /** Novas tentativas por faixa em falhas passageiras (403, timeout, arquivo bloqueado). */
             downloadRetries: int(env, "YTDLP_DOWNLOAD_RETRIES", 2, { min: 0, max: 10 }),
+            /** Teto global de processos do yt-dlp (downloads + metadados). 0 = automático. */
+            maxProcesses: int(env, "YTDLP_MAX_PROCESSES", 0, { min: 0, max: 64 }),
             /** Faixas baixadas ao mesmo tempo em cada job. */
             downloadConcurrency: int(env, "YTDLP_DOWNLOAD_CONCURRENCY", 3, { min: 1, max: 8 }),
             /** Pausa entre downloads de um job, para reduzir chance de bloqueio. */

@@ -526,6 +526,7 @@ export async function downloadMP3(
 
     const result = await runYtDlp(args, {
         timeoutMs: config.ytdlp.downloadTimeoutMs,
+        kind: "download",
         onStdoutLine: onLine,
         onStderrLine: onLine,
         signal: callbacks?.signal,
