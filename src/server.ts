@@ -5,6 +5,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import { config } from "./config";
 import { DownloadError, downloadMP3, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
+import { flushMetadataCache } from "./helper/youtube.adapter";
 import { zipFolder } from "./helper/zipper";
 import { JobQueue, TrackTimeEstimator, estimateRetryAfter } from "./helper/jobQueue";
 import { ProgressTracker } from "./helper/jobProgress";
@@ -579,6 +580,7 @@ function shutdown(signal: string) {
     console.log(`${signal} recebido, encerrando...`);
     server.close(() => process.exit(0));
     for (const job of jobs.values()) removeJob(job);
+    flushMetadataCache();
     setTimeout(() => process.exit(0), 5000).unref();
 }
 process.on("SIGTERM", () => shutdown("SIGTERM"));

@@ -118,10 +118,12 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             topicLookupConcurrency: int(env, "YTDLP_TOPIC_LOOKUP_CONCURRENCY", 4, { min: 1, max: 16 }),
             topicLookupTimeoutMs: int(env, "YTDLP_TOPIC_LOOKUP_TIMEOUT_MS", 15000, { min: 1000 }),
             /** Faixas por processo do yt-dlp na busca de metadados (evita ~1,5 s de inicialização por faixa). */
-            metadataBatchSize: int(env, "YTDLP_METADATA_BATCH_SIZE", 5, { min: 1, max: 50 }),
+            metadataBatchSize: int(env, "YTDLP_METADATA_BATCH_SIZE", 15, { min: 1, max: 50 }),
             /** Cache de metadados por vídeo, em memória. */
             metadataCacheSize: int(env, "METADATA_CACHE_SIZE", 5000, { min: 0 }),
             metadataCacheTtlHours: int(env, "METADATA_CACHE_TTL_HOURS", 24, { min: 1 }),
+            /** Salva o cache de metadados em DATA_DIR/metadata-cache.json (sobrevive a reinícios). Desligado nos testes. */
+            metadataCachePersist: bool(env, "METADATA_CACHE_PERSIST", nodeEnv !== "test"),
             playlistTimeoutMs: int(env, "YTDLP_PLAYLIST_TIMEOUT_MS", 120_000, { min: 5000 }),
             downloadTimeoutMs: int(env, "YTDLP_DOWNLOAD_TIMEOUT_MS", 600_000, { min: 10_000 }),
             /** Novas tentativas por faixa em falhas passageiras (403, timeout, arquivo bloqueado). */

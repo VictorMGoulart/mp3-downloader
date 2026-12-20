@@ -11,6 +11,7 @@ import {
     metadataFromYtDlp,
 } from "./metadata";
 import { TtlCache } from "./cache";
+import { persistCache } from "./persistentCache";
 import { renameWithRetry, removeQuietly } from "./fsRetry";
 import { writeTags } from "./tags";
 import { musicNext } from "./ytmusic";
@@ -123,6 +124,17 @@ const metadataCache = new TtlCache<Resolution>(
     config.ytdlp.metadataCacheSize,
     config.ytdlp.metadataCacheTtlHours * 3_600_000
 );
+
+// Persiste em disco: reinícios e deploys não obrigam a buscar de novo os metadados das mesmas faixas.
+const metadataCachePersistence =
+    config.ytdlp.metadataCachePersist && config.ytdlp.metadataCacheSize > 0
+        ? persistCache(metadataCache, path.join(config.storage.dataDir, "metadata-cache.json"))
+        : null;
+
+/** Grava o cache de metadados agora (chamado ao encerrar o servidor). */
+export function flushMetadataCache(): void {
+    metadataCachePersistence?.flush();
+}
 
 function snapshot(v: Video): Resolution {
     const { id, url, author, title, rawAlbum, rawChannel, rawArtist, rawTrack, metadataSource, duration } = v;
