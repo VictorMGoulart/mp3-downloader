@@ -52,8 +52,10 @@ publish "$TARGET"
 
 # Opcional (DEPLOY_SMOKE_TEST=true): extrai um vídeo de verdade pelo proxy configurado.
 # Pega yt-dlp quebrado, proxy bloqueado ou credencial errada antes de dar o deploy por bom.
+# Lido do ambiente ou do .env do app (DEPLOY_SMOKE_TEST=true).
 smoke_ok() {
-  [ "${DEPLOY_SMOKE_TEST:-false}" = "true" ] || return 0
+  local enabled="${DEPLOY_SMOKE_TEST:-$(sed -n 's/^DEPLOY_SMOKE_TEST=//p' "$APP_DIR/.env" 2>/dev/null | tail -1)}"
+  [ "$enabled" = "true" ] || return 0
   echo "==> Teste de fumaça do yt-dlp"
   docker exec "$CONTAINER" node dist/smoke.js
 }
