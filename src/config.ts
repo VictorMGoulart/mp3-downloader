@@ -47,6 +47,37 @@ function list(env: Env, key: string): string[] {
         .filter(Boolean);
 }
 
+/** Esquemas de proxy aceitos pelo yt-dlp. */
+const PROXY_SCHEMES = /^(https?|socks5h?):$/i;
+
+function validateProxyUrl(key: string, raw: string): string {
+    let url: URL;
+    try {
+        url = new URL(raw);
+    } catch {
+        throw new ConfigError(`${key}: URL de proxy inválida (esperado http://, https:// ou socks5://)`);
+    }
+    if (!PROXY_SCHEMES.test(url.protocol) || !url.hostname) {
+        throw new ConfigError(`${key}: proxy deve ser http://, https:// ou socks5:// (recebido: "${url.protocol}")`);
+    }
+    return raw;
+}
+
+/** Lê a lista de proxies: YTDLP_PROXY (um), YTDLP_PROXIES (vírgulas) e YTDLP_PROXIES_FILE (um por linha, # comenta). */
+function proxyList(env: Env, cwd: string): string[] {
+    const urls = [...list(env, "YTDLP_PROXY"), ...list(env, "YTDLP_PROXIES")];
+    const file = str(env, "YTDLP_PROXIES_FILE");
+    if (file) {
+        const full = path.resolve(cwd, file);
+        if (!fs.existsSync(full)) throw new ConfigError(`YTDLP_PROXIES_FILE aponta para um arquivo inexistente: ${file}`);
+        for (const line of fs.readFileSync(full, "utf8").split(/\r?\n/)) {
+            const entry = line.replace(/#.*$/, "").trim();
+            if (entry) urls.push(entry);
+        }
+    }
+    return [...new Set(urls.map((u) => validateProxyUrl("YTDLP_PROXIES", u)))];
+}
+
 /** Divide argumentos extras respeitando aspas simples/duplas: `--foo "a b" --bar` → ["--foo","a b","--bar"]. */
 export function splitArgs(raw: string | undefined): string[] {
     if (!raw) return [];
@@ -101,8 +132,13 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
         ytdlp: {
             bin: str(env, "YTDLP_PATH", "yt-dlp"),
             ffmpegLocation: str(env, "FFMPEG_LOCATION"),
-            /** Proxy (idealmente residencial) — IPs de datacenter costumam ser bloqueados pelo YouTube. */
-            proxy: str(env, "YTDLP_PROXY"),
+            /**
+             * Servidor de PO tokens (bgutil-ytdlp-pot-provider), ex.: "http://bgutil:4416".
+             * Requer o plugin `bgutil-ytdlp-pot-provider` instalado junto do yt-dlp.
+             */
+            potProviderUrl: str(env, "YTDLP_POT_PROVIDER_URL"),
+            /** Cache do yt-dlp (código do player do YouTube): evita baixá-lo de novo a cada processo. */
+            cacheDir: path.resolve(cwd, str(env, "YTDLP_CACHE_DIR", path.join(dataDir, ".ytdlp-cache"))),
             /** Ex.: "web,mweb" ou "default". Vazio usa o padrão do yt-dlp (recomendado nas versões recentes). */
             playerClient: str(env, "YTDLP_PLAYER_CLIENT"),
             /** PO token, formato "CLIENTE.CONTEXTO+TOKEN" (ex.: "mweb.gvs+XXX"). */
@@ -129,6 +165,25 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             /** Pausa entre downloads de um job, para reduzir chance de bloqueio. */
             sleepBetweenDownloadsMs: int(env, "YTDLP_SLEEP_BETWEEN_MS", 0, { min: 0 }),
         },
+        /**
+         * Proxies do yt-dlp (idealmente residenciais/ISP) — IPs de datacenter costumam ser bloqueados pelo YouTube.
+         * Viram um pool com disjuntor por proxy; veja src/helper/proxyPool.ts e docs/DEPLOY.md.
+         */
+        proxy: {
+            /** URLs fixas (YTDLP_PROXY, YTDLP_PROXIES, YTDLP_PROXIES_FILE). */
+            urls: proxyList(env, cwd),
+            /** URL com "{session}", trocado por um ID aleatório: cada ID = um IP fixo (sessão "sticky"). */
+            sessionTemplate: str(env, "YTDLP_PROXY_SESSION_TEMPLATE"),
+            /** Falhas seguidas (bloqueio, 429, erro de proxy) até tirar o proxy de uso. */
+            failsToOpen: int(env, "PROXY_FAILS_TO_OPEN", 3, { min: 1, max: 100 }),
+            /** Pausa inicial (min) de um proxy com problema; dobra a cada nova falha, até 60 min. */
+            cooldownMinMinutes: int(env, "PROXY_COOLDOWN_MIN", 5, { min: 1, max: 60 }),
+            cooldownMaxMinutes: 60,
+            /** Trocas de proxy por faixa (não contam como novas tentativas). */
+            maxSwaps: int(env, "PROXY_MAX_SWAPS", 3, { min: 0, max: 20 }),
+            /** Checagem periódica de conectividade (padrão: ligada quando há proxy). */
+            healthcheck: false,
+        },
         cookies: {
             /** Caminho para um cookies.txt (formato Netscape). */
             file: str(env, "COOKIES_PATH"),
@@ -138,6 +193,25 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             base64: str(env, "COOKIES_BASE64"),
         },
     };
+
+    const { proxy } = config;
+    if (proxy.sessionTemplate) {
+        if (!proxy.sessionTemplate.includes("{session}")) {
+            throw new ConfigError('YTDLP_PROXY_SESSION_TEMPLATE deve conter "{session}" (ex.: http://user-session-{session}:senha@host:porta)');
+        }
+        validateProxyUrl("YTDLP_PROXY_SESSION_TEMPLATE", proxy.sessionTemplate.split("{session}").join("abc123"));
+    }
+    const hasPool = proxy.urls.length > 0 || !!proxy.sessionTemplate;
+    proxy.healthcheck = bool(env, "YTDLP_PROXY_HEALTHCHECK", hasPool) && hasPool;
+    // A consulta ao YouTube Music (undici ProxyAgent) só é feita por proxy HTTP(S) aqui; com SOCKS ela
+    // sairia direto pelo IP do servidor — melhor recusar do que vazar o IP e ser bloqueado.
+    const socks = [...proxy.urls, proxy.sessionTemplate ?? ""].some((u) => /^socks/i.test(u));
+    if (socks && config.ytdlp.musicFallback) {
+        throw new ConfigError("Proxy SOCKS não é suportado na consulta ao YouTube Music: use proxy HTTP(S) ou defina YTMUSIC_FALLBACK=false.");
+    }
+    if (config.ytdlp.potProviderUrl && !/^https?:\/\/[^\s]+$/i.test(config.ytdlp.potProviderUrl)) {
+        throw new ConfigError("YTDLP_POT_PROVIDER_URL deve ser uma URL http(s), ex.: http://bgutil:4416");
+    }
 
     if (config.cookies.file && !fs.existsSync(path.resolve(cwd, config.cookies.file))) {
         throw new ConfigError(`COOKIES_PATH aponta para um arquivo inexistente: ${config.cookies.file}`);
