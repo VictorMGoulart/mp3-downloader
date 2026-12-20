@@ -61,7 +61,17 @@ publish() {
 echo "==> Publicando $TARGET (anterior: ${PREV:-nenhum})"
 publish "$TARGET"
 
-if wait_healthy; then
+# Opcional (DEPLOY_SMOKE_TEST=true): extrai um vídeo de verdade pelo proxy configurado.
+# Pega yt-dlp quebrado, proxy bloqueado ou credencial errada antes de dar o deploy por bom.
+# Lido do ambiente ou do .env do app (DEPLOY_SMOKE_TEST=true).
+smoke_ok() {
+  local enabled="${DEPLOY_SMOKE_TEST:-$(sed -n 's/^DEPLOY_SMOKE_TEST=//p' "$APP_DIR/.env" 2>/dev/null | tail -1)}"
+  [ "$enabled" = "true" ] || return 0
+  echo "==> Teste de fumaça do yt-dlp"
+  docker exec "$CONTAINER" node dist/smoke.js
+}
+
+if wait_healthy && smoke_ok; then
   echo "$TARGET" > "$STATE"
   docker image prune -f > /dev/null
   echo "==> OK: $TARGET no ar"
@@ -69,7 +79,7 @@ if wait_healthy; then
 fi
 
 # Só as últimas linhas: a saída volta para o GitHub Actions (log visível a quem tem acesso ao repositório).
-echo "==> ERRO: o app não ficou saudável. Últimas linhas do log:"
+echo "==> ERRO: o app não ficou saudável (ou o teste de fumaça falhou). Últimas linhas do log:"
 docker logs "$CONTAINER" --tail 20 2>&1 | sed -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^[:space:]/@]+@#\1***@#g' || true
 
 if [ -n "$PREV" ] && [ "$PREV" != "$TARGET" ]; then
