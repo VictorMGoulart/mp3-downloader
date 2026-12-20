@@ -1,0 +1,3 @@
+# Versão do yt-dlp instalada na imagem (o Dependabot abre PR quando sai uma nova).
+# Em produção, YTDLP_AUTO_UPDATE=true ainda pode instalar uma mais nova em /data (ver entrypoint.sh).
+yt-dlp[default]==2026.12.12

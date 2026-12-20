@@ -86,6 +86,7 @@ O provedor OIDC do GitHub já existe na conta (criado para o BTC).
 3. **Política em linha** `deploy-apps-server`: a mesma da role do BTC (`ssm:SendCommand` só para a instância e o documento `AWS-RunShellScript`, mais `ssm:GetCommandInvocation`).
 4. **GitHub → Settings → Environments → `production`** (criado na primeira execução da esteira):
    - Deployment branches: só `main`
+   - **Required reviewers**: marque você mesmo. Assim nenhum deploy roda sem aprovação manual, mesmo que um token do GitHub vaze ou um workflow seja alterado. Sem custo em repositório público.
    - Variables: `AWS_ROLE_ARN` (`arn:aws:iam::<conta>:role/github-deploy-mp3-downloader`), `EC2_INSTANCE_ID` (o mesmo do BTC), `AWS_REGION` = `sa-east-1`
 5. Primeiro deploy: **Actions → CI/CD → Run workflow**. Depois, todo push na `main` publica sozinho.
 
@@ -107,8 +108,8 @@ Em PaaS, aponte para o `Dockerfile` do repositório e configure as variáveis no
 
 Em casa o yt-dlp funciona, mas em servidor de nuvem o YouTube costuma bloquear com *"Sign in to confirm you're not a bot"*. Em ordem de esforço:
 
-1. **Mantenha o yt-dlp atualizado.** `YTDLP_AUTO_UPDATE=true` (padrão) atualiza a cada start do container. Reinicie o serviço quando parar de funcionar.
-2. **Runtime JS.** As versões atuais do yt-dlp precisam de um runtime JS para o YouTube. A imagem já instala o **deno**.
+1. **Mantenha o yt-dlp atualizado.** A imagem traz a versão fixada em `requirements.txt` (o Dependabot abre PR semanal quando sai outra). Com `YTDLP_AUTO_UPDATE=true`, o container instala uma versão mais nova em `/data/ytdlp` em segundo plano, no máximo uma vez a cada 24 h, sem reiniciar (a raiz do container é somente leitura). Log da última tentativa: `/opt/apps/mp3/data/ytdlp/last-update.log`.
+2. **Runtime JS.** As versões atuais do yt-dlp precisam de um runtime JS para o YouTube. A imagem já traz o **deno** (versão fixada por digest).
 3. **Cookies.** Exporte os cookies de uma conta **descartável** logada no YouTube (extensão "Get cookies.txt LOCALLY", formato Netscape) e configure **uma** das opções:
    - `COOKIES_BASE64`: `base64 -w0 cookies.txt` (Linux) ou `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cookies.txt"))` (PowerShell). É a opção mais prática em PaaS.
    - `COOKIES_PATH`: monte o arquivo como volume (veja o `docker-compose.yml`).
@@ -123,13 +124,42 @@ Em casa o yt-dlp funciona, mas em servidor de nuvem o YouTube costuma bloquear c
 5. **PO token.** Para casos persistentes, veja o [guia de PO Token do yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) e use `YTDLP_PO_TOKEN=mweb.gvs+TOKEN` (com `YTDLP_PLAYER_CLIENT=default,mweb`).
 6. **Reduza o volume.** `YTDLP_TOPIC_LOOKUP=false` elimina uma busca por faixa ao listar; `YTDLP_SLEEP_BETWEEN_MS=2000` espaça os downloads; `YTDLP_EXTRA_ARGS=--sleep-requests 1` espaça as requisições.
 
-O `GET /api/status` mostra a versão do yt-dlp e se há cookies configurados. O frontend exibe uma mensagem clara quando o YouTube bloqueia.
+Fora de produção, o `GET /api/status` mostra a versão do yt-dlp e se há cookies configurados (em produção esses campos são omitidos; use `docker exec mp3-app yt-dlp --version`). O frontend exibe uma mensagem clara quando o YouTube bloqueia.
 
 ## Site público: limites
 
-Os padrões em produção já limitam abuso: `RATE_LIMIT_MAX=20` requisições por IP a cada 15 min, `MAX_CONCURRENT_JOBS=2`. Não há limite de músicas por download nem de faixas por playlist; se precisar, defina `MAX_TRACKS_PER_JOB` e `MAX_PLAYLIST_ITEMS` (0 = sem limite). Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
+Os padrões em produção já limitam abuso:
+
+| Variável | Produção | O que faz |
+| --- | --- | --- |
+| `RATE_LIMIT_MAX` | 20 / 15 min | Buscas e downloads por IP (IPv6 agrupado por /64) |
+| `DAILY_TRACK_QUOTA_PER_IP` | 300 | Faixas por IP a cada 24 h (protege o saldo do proxy) |
+| `MAX_VIDEO_DURATION_SECONDS` | 1200 | Recusa faixas acima de 20 min (mixes de horas) |
+| `MAX_TRACKS_PER_JOB` / `MAX_PLAYLIST_ITEMS` | 200 / 500 (no `.env` de produção) | Tamanho de um download / de uma playlist |
+| `ABANDONED_JOB_MINUTES` | 10 | Cancela o download se a aba foi fechada |
+| `MAX_SSE_CLIENTS_PER_JOB` / `_PER_IP` | 3 / 10 | Conexões de progresso abertas |
+| `TURNSTILE_SECRET_KEY` | vazio | Anti-robô da Cloudflare (opcional, ver abaixo) |
+
+Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
 
 Atrás de proxy reverso (padrão em PaaS), `TRUST_PROXY=true` (padrão em produção) garante que o rate limit use o IP real do visitante.
+
+O servidor também envia CSP, `Permissions-Policy`, COOP e HSTS; erros internos voltam só com uma mensagem genérica e um `requestId` (o detalhe fica no `docker logs`), e usuário/senha do proxy são mascarados em logs e mensagens.
+
+## Hardening manual (AWS/Cloudflare)
+
+Passos que dependem de acesso à conta e **não** são feitos pela esteira. Faça uma vez, na ordem que preferir:
+
+1. **IMDSv2 obrigatório, hop limit 1** (EC2 → instância → Ações → Configurações da instância → Modificar opções de metadados): `HttpTokens=required`, `HttpPutResponseHopLimit=1`. Com hop limit 1, um container não alcança as credenciais da role da VM.
+   `aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 1`
+2. **Bloquear o metadata para containers** (defesa extra), na VM:
+   `iptables -I DOCKER-USER -d 169.254.169.254 -j DROP` e torne persistente (`iptables-persistent` / `netfilter-persistent save`). Confira antes se nenhum container (ex.: cloudflared, BTC) usa o metadata.
+3. **`hidepid=2` no /proc** do host: `mount -o remount,hidepid=2 /proc` e, no `/etc/fstab`, `proc /proc proc defaults,hidepid=2 0 0`. Evita que um usuário/processo veja a linha de comando (com a URL do proxy) dos outros.
+4. **Rede Docker separada** para o mp3: crie `docker network create mp3-net`, conecte o cloudflared a ela (`docker network connect mp3-net <cloudflared>`) e troque `apps-net` por `mp3-net` no `deploy/compose.yml`. Assim o app não fala com o BTC. Não foi feito automaticamente porque o cloudflared pertence ao projeto do BTC: mudar a rede dele por aqui poderia derrubar o outro site.
+5. **Cloudflare WAF → Rate limiting rule** para o subdomínio: por exemplo, `POST /api/download` e `/api/playlist` com mais de 30 req/min por IP → Block 10 min. Barra o abuso antes de chegar à VM (o plano grátis tem 1 regra).
+6. **Turnstile**: Cloudflare → Turnstile → Add site (modo *Managed*, domínio do subdomínio). Guarde `TURNSTILE_SITE_KEY` e `TURNSTILE_SECRET_KEY` no `.env` **só depois** que o front exibir o widget (enquanto não exibir, todo download seria recusado).
+7. **Teto de gastos no provedor de proxy**: configure limite mensal de GB/valor e alerta por e-mail. A cota diária por IP limita cada visitante, mas não o total.
+8. **Relação de confiança OIDC**: confira em IAM → Roles → `github-deploy-mp3-downloader` → Trust relationships que a condição é `StringEquals` em `token.actions.githubusercontent.com:sub` = `repo:VictorMGoulart/mp3-downloader:environment:production` (sem `*`) e `aud` = `sts.amazonaws.com`.
 
 ## Aviso
 
