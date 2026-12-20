@@ -27,7 +27,19 @@ app.use((_req, res, next) => {
     res.setHeader("X-Frame-Options", "DENY");
     next();
 });
-app.use(express.static(config.server.publicDir, { index: "index.html", maxAge: config.isProd ? "1h" : 0 }));
+// Arquivos de /assets têm hash no nome (Vite): podem ficar em cache para sempre.
+// index.html sempre revalida, para pegar o build novo logo após um deploy.
+app.use(
+    express.static(config.server.publicDir, {
+        index: "index.html",
+        maxAge: config.isProd ? "1h" : 0,
+        setHeaders: (res, filePath) => {
+            const rel = path.relative(config.server.publicDir, filePath).split(path.sep).join("/");
+            if (rel.startsWith("assets/")) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            else if (rel === "index.html") res.setHeader("Cache-Control", "no-cache");
+        },
+    })
+);
 
 const limiter = createRateLimiter(
     config.limits.rateLimitPerWindow,
