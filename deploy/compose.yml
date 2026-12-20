@@ -23,6 +23,14 @@ services:
       YTDLP_POT_PROVIDER_URL: http://bgutil:4416
     volumes:
       - /opt/apps/mp3/data:/data
+    # Endurecimento: raiz somente leitura, sem capabilities nem escalada de privilégio.
+    # Áreas graváveis: /data (volume) e /tmp (tmpfs, em memória; cookies ficam aqui).
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
     # Só no loopback da VM (inalcançável de fora). A 3000 já é do BTC, por isso a 3001.
     # Permite abrir o app pelo túnel do Session Manager antes de publicar na Cloudflare.
     ports:

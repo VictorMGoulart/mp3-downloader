@@ -128,6 +128,20 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             rateLimitWindowMinutes: int(env, "RATE_LIMIT_WINDOW_MINUTES", 15, { min: 1 }),
             /** Espaço livre mínimo em DATA_DIR para aceitar e continuar downloads. 0 desativa. */
             minFreeDiskMb: int(env, "MIN_FREE_DISK_MB", isProd ? 2048 : 0, { min: 0 }),
+            /** Duração máxima (segundos) de cada faixa baixada. 0 = sem limite. Evita mixes de horas. */
+            maxVideoDurationSeconds: int(env, "MAX_VIDEO_DURATION_SECONDS", isProd ? 1200 : 0, { min: 0 }),
+            /** Faixas que cada IP pode baixar em 24 h. 0 = sem limite. */
+            dailyTrackQuotaPerIp: int(env, "DAILY_TRACK_QUOTA_PER_IP", isProd ? 300 : 0, { min: 0 }),
+            /** Cancela o download se ninguém acompanha o progresso (aba fechada) por esse tempo. 0 desativa. */
+            abandonedJobMinutes: int(env, "ABANDONED_JOB_MINUTES", 10, { min: 0 }),
+            /** Conexões simultâneas de progresso (SSE). */
+            maxSseClientsPerJob: int(env, "MAX_SSE_CLIENTS_PER_JOB", 3, { min: 1 }),
+            maxSseClientsPerIp: int(env, "MAX_SSE_CLIENTS_PER_IP", 10, { min: 1 }),
+        },
+        turnstile: {
+            /** Cloudflare Turnstile (anti-robô). Com a chave secreta definida, /api/download exige o token. */
+            siteKey: str(env, "TURNSTILE_SITE_KEY"),
+            secretKey: str(env, "TURNSTILE_SECRET_KEY"),
         },
         ytdlp: {
             bin: str(env, "YTDLP_PATH", "yt-dlp"),
@@ -225,10 +239,11 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
 
 /**
  * Resolve o arquivo de cookies a ser passado ao yt-dlp.
- * Cookies vindos de env são gravados numa cópia gravável em DATA_DIR (o yt-dlp reescreve o arquivo ao terminar).
+ * Cookies vindos de env são gravados numa cópia gravável (o yt-dlp reescreve o arquivo ao terminar):
+ * em produção no tmpfs do container (/tmp, some ao reiniciar e não fica no disco da VM); em dev em DATA_DIR.
  * Por compatibilidade, ainda detecta ./cookies.txt e /app/cookies.txt.
  */
-export function resolveCookiesFile(cfg: AppConfig, cwd = process.cwd()): string | null {
+export function resolveCookiesFile(cfg: AppConfig, cwd = process.cwd(), tmpDir = os.tmpdir()): string | null {
     const { file, text, base64 } = cfg.cookies;
     let content: string | undefined;
 
@@ -246,8 +261,9 @@ export function resolveCookiesFile(cfg: AppConfig, cwd = process.cwd()): string 
         throw new ConfigError("Cookies inválidos: esperado arquivo no formato Netscape (cookies.txt).");
     }
 
-    fs.mkdirSync(cfg.storage.dataDir, { recursive: true });
-    const target = path.join(cfg.storage.dataDir, "cookies.txt");
+    const dir = cfg.isProd ? path.join(tmpDir, "mp3-downloader-secrets") : cfg.storage.dataDir;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const target = path.join(dir, "cookies.txt");
     fs.writeFileSync(target, content.endsWith("\n") ? content : content + "\n", { mode: 0o600 });
     return target;
 }

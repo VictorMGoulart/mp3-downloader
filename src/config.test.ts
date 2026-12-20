@@ -77,6 +77,18 @@ describe("buildConfig", () => {
         expect(c.ytdlp.topicLookup).toBe(true);
         expect(c.limits.minFreeDiskMb).toBe(2048);
         expect(c.server.clientIpHeader).toBe("");
+        expect(c.limits.maxVideoDurationSeconds).toBe(1200);
+        expect(c.limits.dailyTrackQuotaPerIp).toBe(300);
+        expect(c.limits.abandonedJobMinutes).toBe(10);
+        expect(c.turnstile.secretKey).toBeUndefined();
+    });
+
+    it("limites novos ficam desligados em dev", () => {
+        const c = buildConfig({}, tmp);
+        expect(c.limits.maxVideoDurationSeconds).toBe(0);
+        expect(c.limits.dailyTrackQuotaPerIp).toBe(0);
+        expect(c.limits.maxSseClientsPerJob).toBe(3);
+        expect(c.limits.maxSseClientsPerIp).toBe(10);
     });
 
     it("lê o cabeçalho de IP do proxy e o mínimo de disco", () => {
@@ -158,6 +170,14 @@ describe("resolveCookiesFile", () => {
     it("grava COOKIES_TXT numa cópia em DATA_DIR", () => {
         const p = resolveCookiesFile(cfg({ COOKIES_TXT: COOKIES }), tmp);
         expect(p).toBe(path.join(tmp, "data", "cookies.txt"));
+        expect(read(p)).toBe(COOKIES);
+    });
+
+    it("em produção grava a cópia no tmp (tmpfs), fora de DATA_DIR", () => {
+        const prod = buildConfig({ NODE_ENV: "production", DATA_DIR: "data", COOKIES_TXT: COOKIES }, tmp);
+        const p = resolveCookiesFile(prod, tmp, path.join(tmp, "tmpfs"));
+        expect(p).toBe(path.join(tmp, "tmpfs", "mp3-downloader-secrets", "cookies.txt"));
+        expect(fs.existsSync(path.join(tmp, "data", "cookies.txt"))).toBe(false);
         expect(read(p)).toBe(COOKIES);
     });
 
