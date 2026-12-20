@@ -32,8 +32,10 @@ let secretDir: string | undefined;
 /** Pasta privada (0700) em os.tmpdir() para os arquivos de config com credenciais. */
 function getSecretDir(): string {
     if (!secretDir || !fs.existsSync(secretDir)) {
-        secretDir = fs.mkdtempSync(path.join(os.tmpdir(), "ytdlp-secrets-"));
-        fs.chmodSync(secretDir, 0o700);
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ytdlp-secrets-"));
+        fs.chmodSync(dir, 0o700);
+        process.once("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+        secretDir = dir;
     }
     return secretDir;
 }

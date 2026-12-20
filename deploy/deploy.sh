@@ -50,14 +50,22 @@ publish() {
 echo "==> Publicando $TARGET (anterior: ${PREV:-nenhum})"
 publish "$TARGET"
 
-if wait_healthy; then
+# Opcional (DEPLOY_SMOKE_TEST=true): extrai um vídeo de verdade pelo proxy configurado.
+# Pega yt-dlp quebrado, proxy bloqueado ou credencial errada antes de dar o deploy por bom.
+smoke_ok() {
+  [ "${DEPLOY_SMOKE_TEST:-false}" = "true" ] || return 0
+  echo "==> Teste de fumaça do yt-dlp"
+  docker exec "$CONTAINER" node dist/smoke.js
+}
+
+if wait_healthy && smoke_ok; then
   echo "$TARGET" > "$STATE"
   docker image prune -f > /dev/null
   echo "==> OK: $TARGET no ar"
   exit 0
 fi
 
-echo "==> ERRO: o app não ficou saudável. Últimas linhas do log:"
+echo "==> ERRO: o app não ficou saudável (ou o teste de fumaça falhou). Últimas linhas do log:"
 docker logs "$CONTAINER" --tail 60 2>&1 || true
 
 if [ -n "$PREV" ] && [ "$PREV" != "$TARGET" ]; then
