@@ -17,7 +17,18 @@ COMPOSE=(docker compose -p "$PROJECT" -f "$REPO/deploy/compose.yml")
 TARGET="${1:?informe o commit a publicar}"
 PREV="$(cat "$STATE" 2>/dev/null || true)"
 
-# O start atualiza o yt-dlp antes de subir o servidor, então dá mais tempo que o BTC (até 4 min).
+# Só aceita um SHA completo: o argumento chega pela esteira e não pode virar opção do git nem comando.
+SHA_RE='^[0-9a-f]{40}$'
+if ! [[ "$TARGET" =~ $SHA_RE ]]; then
+  echo "==> ERRO: commit inválido (esperado SHA de 40 caracteres hexadecimais)" >&2
+  exit 2
+fi
+if [ -n "$PREV" ] && ! [[ "$PREV" =~ $SHA_RE ]]; then
+  echo "==> Aviso: $STATE com conteúdo inválido; rollback desativado" >&2
+  PREV=""
+fi
+
+# O build da imagem pode demorar; dá mais tempo que o BTC para ficar saudável (até 4 min).
 wait_healthy() {
   local status
   for _ in $(seq 1 80); do
@@ -42,7 +53,7 @@ migrate_project() {
 
 publish() {
   git -C "$REPO" fetch --quiet origin
-  git -C "$REPO" checkout --quiet --force "$1"
+  git -C "$REPO" checkout --quiet --force "$1" --
   migrate_project
   "${COMPOSE[@]}" up -d --build --remove-orphans
 }
@@ -50,15 +61,26 @@ publish() {
 echo "==> Publicando $TARGET (anterior: ${PREV:-nenhum})"
 publish "$TARGET"
 
-if wait_healthy; then
+# Opcional (DEPLOY_SMOKE_TEST=true): extrai um vídeo de verdade pelo proxy configurado.
+# Pega yt-dlp quebrado, proxy bloqueado ou credencial errada antes de dar o deploy por bom.
+# Lido do ambiente ou do .env do app (DEPLOY_SMOKE_TEST=true).
+smoke_ok() {
+  local enabled="${DEPLOY_SMOKE_TEST:-$(sed -n 's/^DEPLOY_SMOKE_TEST=//p' "$APP_DIR/.env" 2>/dev/null | tail -1)}"
+  [ "$enabled" = "true" ] || return 0
+  echo "==> Teste de fumaça do yt-dlp"
+  docker exec "$CONTAINER" node dist/smoke.js
+}
+
+if wait_healthy && smoke_ok; then
   echo "$TARGET" > "$STATE"
   docker image prune -f > /dev/null
   echo "==> OK: $TARGET no ar"
   exit 0
 fi
 
-echo "==> ERRO: o app não ficou saudável. Últimas linhas do log:"
-docker logs "$CONTAINER" --tail 60 2>&1 || true
+# Só as últimas linhas: a saída volta para o GitHub Actions (log visível a quem tem acesso ao repositório).
+echo "==> ERRO: o app não ficou saudável (ou o teste de fumaça falhou). Últimas linhas do log:"
+docker logs "$CONTAINER" --tail 20 2>&1 | sed -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^[:space:]/@]+@#\1***@#g' || true
 
 if [ -n "$PREV" ] && [ "$PREV" != "$TARGET" ]; then
   echo "==> Revertendo para $PREV"

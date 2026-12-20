@@ -4,7 +4,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { config } from "./config";
-import { DownloadError, downloadMP3, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
+import { DownloadError, downloadMP3, durationLimitMessage, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
 import { flushMetadataCache } from "./helper/youtube.adapter";
 import { zipFolder } from "./helper/zipper";
 import { JobQueue, TrackTimeEstimator, estimateRetryAfter } from "./helper/jobQueue";
@@ -12,9 +12,12 @@ import { ProgressTracker } from "./helper/jobProgress";
 import { fileSize, logStage } from "./helper/log";
 import { metrics } from "./helper/metrics";
 import { removeQuietly } from "./helper/fsRetry";
-import { clientIp, createRateLimiter } from "./helper/rateLimit";
+import { clientIp, createConnectionCounter, createDailyQuota, createRateLimiter, ipBucket } from "./helper/rateLimit";
+import { PublicError, maskUrlCredentials, securityHeaders, verifyTurnstile } from "./helper/security";
 import { DownloadItem, ValidationError, parseDownloadRequest, parseYoutubeUrl, safeFilename } from "./helper/validation";
-import { getCookiesFile, getYtDlpVersion } from "./helper/ytdlp";
+import { type YtDlpErrorKind, getCookiesFile, getYtDlpVersion } from "./helper/ytdlp";
+import { proxyPool } from "./helper/proxyPool";
+import { nextRetryStep } from "./helper/retryPolicy";
 import { DownloadProgressEvent } from "./type/video.type";
 
 const app = express();
@@ -24,12 +27,7 @@ if (config.server.trustProxy) app.set("trust proxy", 1);
 if (config.server.corsOrigins.length) app.use(cors({ origin: config.server.corsOrigins }));
 // Sem limite de faixas por download: uma lista de alguns milhares de faixas ocupa poucos MB.
 app.use(express.json({ limit: "10mb" }));
-app.use((_req, res, next) => {
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Frame-Options", "DENY");
-    next();
-});
+app.use(securityHeaders({ hsts: config.isProd }));
 // Arquivos de /assets têm hash no nome (Vite): podem ficar em cache para sempre.
 // index.html sempre revalida, para pegar o build novo logo após um deploy.
 app.use(
@@ -48,8 +46,12 @@ const limiter = createRateLimiter(
     config.limits.rateLimitPerWindow,
     config.limits.rateLimitWindowMinutes * 60_000,
     Date.now,
-    (req) => clientIp(req, config.server.clientIpHeader)
+    (req) => ipBucket(clientIp(req, config.server.clientIpHeader))
 );
+/** Chave por visitante (IPv6 agrupado por /64) para cota e conexões. */
+const visitorKey = (req: Request) => ipBucket(clientIp(req, config.server.clientIpHeader));
+const dailyQuota = createDailyQuota(config.limits.dailyTrackQuotaPerIp);
+const sseConnections = createConnectionCounter(config.limits.maxSseClientsPerIp);
 
 /** Espaço livre (MB) no disco de DATA_DIR; Infinity se não der para medir. */
 function freeDiskMb(): number {
@@ -91,6 +93,8 @@ interface JobData {
     failedSent: number;
     /** Quando saiu da fila e começou a baixar. */
     startedAt?: number;
+    /** Última vez que havia alguém acompanhando o progresso (SSE). Sem ninguém por muito tempo, o job é cancelado. */
+    lastClientAt: number;
 }
 
 const jobs = new Map<string, JobData>();
@@ -218,6 +222,14 @@ setInterval(() => {
     for (const job of jobs.values()) {
         if (!isRunning(job) && job.status !== "queued" && Date.now() - job.lastAccess > ttl) removeJob(job);
     }
+    // Aba fechada no meio do download: ninguém vai buscar o ZIP, então não vale gastar proxy/CPU/disco.
+    const abandonMs = config.limits.abandonedJobMinutes * 60_000;
+    for (const job of jobs.values()) {
+        if (abandonMs > 0 && isRunning(job) && job.clients.length === 0 && Date.now() - job.lastClientAt > abandonMs) {
+            console.warn(`[job] ${job.id}: sem ninguém acompanhando há ${config.limits.abandonedJobMinutes} min, cancelando`);
+            removeJob(job);
+        }
+    }
     sweepOrphans(5 * 60_000);
 }, 60_000).unref();
 
@@ -240,7 +252,11 @@ function uniqueFilename(base: string, used: Set<string>): string {
     return name;
 }
 
-/** Baixa uma faixa, repetindo em falhas passageiras. Retorna false se ela teve de ser pulada. */
+/**
+ * Baixa uma faixa, repetindo em falhas passageiras. Retorna false se ela teve de ser pulada.
+ * Cada tentativa usa um proxy do pool do começo ao fim; bloqueio/429/proxy fora do ar trocam de
+ * proxy entre tentativas (contam em PROXY_MAX_SWAPS, não como tentativa). Veja retryPolicy.ts.
+ */
 async function downloadWithRetries(
     job: JobData,
     item: DownloadItem,
@@ -248,6 +264,12 @@ async function downloadWithRetries(
     onProgress: (percent: number) => void
 ): Promise<boolean> {
     const maxAttempts = 1 + config.ytdlp.downloadRetries;
+    const pool = proxyPool();
+    let lease = pool.acquire("download");
+    let playerClient: string | undefined;
+    let swaps = 0;
+    let forbiddenRetried = false;
+    const clientRetried = new Set<YtDlpErrorKind>();
     let url = item.url;
     const tried = [item.id];
     let lookups = 0;
@@ -257,12 +279,13 @@ async function downloadWithRetries(
                 onProgress,
                 signal: job.abort.signal,
                 attempt,
+                lease,
+                playerClient,
             });
             return true;
         } catch (err) {
             if (job.abort.signal.aborted) return false;
             const message = (err as Error).message;
-            const retryable = err instanceof DownloadError && err.retryable;
             removePartialFiles(job.tempFolder, filename);
 
             // Indisponível: tenta o vídeo equivalente que o YouTube Music toca no lugar (as tags editadas continuam).
@@ -284,19 +307,48 @@ async function downloadWithRetries(
                 }
             }
 
-            if (retryable && attempt < maxAttempts) {
-                console.warn(`[download] ${item.id}: tentativa ${attempt} falhou (${message}). Tentando de novo...`);
-                onProgress(0);
-                job.message = `Falha temporária em "${item.title}". Tentando de novo (${attempt + 1}/${maxAttempts})...`;
+            const failure =
+                err instanceof DownloadError ? { kind: err.kind, retryable: err.retryable } : { kind: "unknown" as const, retryable: false };
+            const step = nextRetryStep(failure, {
+                attempt,
+                maxAttempts,
+                swaps,
+                maxSwaps: config.proxy.maxSwaps,
+                canSwap: pool.canSwap(lease),
+                forbiddenRetried,
+                clientRetried,
+            });
+            const via = lease ? ` via ${lease.id}` : "";
+            if (step.action === "fail") {
+                console.error(`[download] ${item.id}: ${message} (${failure.kind}${via})`);
+                job.message = `Falha em "${item.title}": ${message}. Pulando...`;
                 broadcastJob(job);
-                await sleep(2000 * attempt);
-                if (job.abort.signal.aborted) return false;
-                continue;
+                return false;
             }
-            console.error(`[download] ${item.id}: ${message}`);
-            job.message = `Falha em "${item.title}": ${message}. Pulando...`;
+
+            onProgress(0);
+            if (step.action === "swap") {
+                swaps++;
+                const previous = lease;
+                lease = pool.acquire("download", previous ? [previous.id] : []);
+                attempt--; // troca de proxy não conta como tentativa
+                console.warn(`[download] ${item.id}: ${failure.kind}${via}; trocando para ${lease?.id} (${swaps}/${config.proxy.maxSwaps})`);
+                job.message = `"${item.title}": bloqueio no servidor, tentando por outra conexão...`;
+            } else if (step.action === "client") {
+                clientRetried.add(failure.kind);
+                playerClient = step.playerClient;
+                attempt--;
+                if (failure.kind === "extractor") console.warn(`[download] ${item.id}: falha do extrator (${message}) — atualize o yt-dlp`);
+                else console.warn(`[download] ${item.id}: ${failure.kind}; tentando com player_client=${step.playerClient}`);
+                job.message = `Falha temporária em "${item.title}". Tentando de outro jeito...`;
+            } else {
+                if (failure.kind === "forbidden") forbiddenRetried = true;
+                console.warn(`[download] ${item.id}: tentativa ${attempt} falhou (${message}${via}). Tentando de novo...`);
+                job.message = `Falha temporária em "${item.title}". Tentando de novo (${attempt + 1}/${maxAttempts})...`;
+            }
             broadcastJob(job);
-            return false;
+            if (step.delayMs) await sleep(step.delayMs);
+            if (job.abort.signal.aborted) return false;
         }
     }
     return false;
@@ -452,9 +504,33 @@ app.post("/api/playlist", limiter.middleware, async (req: Request, res: Response
     res.end();
 });
 
-app.post("/api/download", limiter.middleware, (req: Request, res: Response, next: NextFunction) => {
+app.post("/api/download", limiter.middleware, async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { items, zipName } = parseDownloadRequest(req.body, config.limits.maxTracksPerJob);
+
+        // Anti-robô opcional (Cloudflare Turnstile): só vale com TURNSTILE_SECRET_KEY definida.
+        if (config.turnstile.secretKey) {
+            const check = await verifyTurnstile(
+                req.body?.turnstileToken,
+                config.turnstile.secretKey,
+                clientIp(req, config.server.clientIpHeader)
+            );
+            if (!check.ok && check.reason === "unavailable") {
+                res.setHeader("Retry-After", "30");
+                return res.status(503).json({ error: "Não foi possível confirmar a verificação anti-robô. Tente novamente." });
+            }
+            if (!check.ok) return res.status(403).json({ error: "Verificação anti-robô inválida ou expirada. Recarregue a página." });
+        }
+
+        // Duração já conhecida pela listagem: recusa cedo. O yt-dlp confere de novo no download (--match-filter).
+        const maxDuration = config.limits.maxVideoDurationSeconds;
+        const tooLong = maxDuration > 0 ? items.filter((i) => (i.durationSeconds ?? 0) > maxDuration) : [];
+        if (tooLong.length) {
+            const names = tooLong.slice(0, 5).map((i) => `"${i.title}"`).join(", ") + (tooLong.length > 5 ? "..." : "");
+            return res.status(400).json({
+                error: `${durationLimitMessage(maxDuration)} Desmarque ${tooLong.length === 1 ? "a faixa" : `as ${tooLong.length} faixas`}: ${names}.`,
+            });
+        }
 
         if (diskLow()) {
             res.setHeader("Retry-After", "300");
@@ -464,6 +540,15 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
             const running = downloadQueue.runningJobs.map((j) => j.totalCount - j.completedCount);
             res.setHeader("Retry-After", String(estimateRetryAfter(running, trackTimes.secondsPerTrack)));
             return res.status(503).json({ error: "Servidor ocupado com outros downloads. Tente novamente em instantes." });
+        }
+
+        const quota = dailyQuota.consume(visitorKey(req), items.length);
+        if (!quota.allowed) {
+            res.setHeader("Retry-After", String(quota.retryAfterSec));
+            const left = Math.max(0, quota.remaining);
+            return res.status(429).json({
+                error: `Limite diário de ${config.limits.dailyTrackQuotaPerIp} faixas atingido${left ? ` (restam ${left} hoje)` : ""}. Tente novamente amanhã.`,
+            });
         }
 
         const id = crypto.randomUUID();
@@ -486,6 +571,7 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
             completedCount: 0,
             failedIds: [],
             failedSent: 0,
+            lastClientAt: Date.now(),
         };
         fs.mkdirSync(job.tempFolder, { recursive: true });
         jobs.set(id, job);
@@ -507,6 +593,15 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
 app.get("/api/progress/:jobId", (req: Request, res: Response) => {
     const job = jobs.get(String(req.params.jobId));
     if (!job) return res.status(404).json({ error: "Job não encontrado." });
+    if (job.clients.length >= config.limits.maxSseClientsPerJob) {
+        res.setHeader("Retry-After", "10");
+        return res.status(429).json({ error: "Muitas conexões acompanhando este download." });
+    }
+    const releaseSlot = sseConnections.acquire(visitorKey(req));
+    if (!releaseSlot) {
+        res.setHeader("Retry-After", "10");
+        return res.status(429).json({ error: "Muitas conexões abertas. Feche outras abas e tente de novo." });
+    }
 
     res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -515,13 +610,16 @@ app.get("/api/progress/:jobId", (req: Request, res: Response) => {
         "X-Accel-Buffering": "no", // desliga buffer do Nginx
     });
     job.clients.push(res);
+    job.lastClientAt = Date.now();
     broadcastJob(job, res); // estado atual só para quem acabou de conectar
 
     // Mantém a conexão viva atrás de proxies que derrubam conexões ociosas
     const ping = setInterval(() => res.write(": ping\n\n"), 20_000);
     req.on("close", () => {
         clearInterval(ping);
+        releaseSlot();
         job.clients = job.clients.filter((c) => c !== res);
+        job.lastClientAt = Date.now();
     });
 });
 
@@ -551,10 +649,13 @@ app.get("/api/status", async (_req: Request, res: Response) => {
     const ytdlpVersion = await getYtDlpVersion();
     res.status(ytdlpVersion ? 200 : 503).json({
         status: ytdlpVersion ? "ok" : "degraded",
-        ytdlpVersion,
-        cookiesConfigured: getCookiesFile() !== null,
+        // Em produção não expõe versão exata nem se há cookies (ajudaria a mirar falhas conhecidas).
+        ...(config.isProd ? {} : { ytdlpVersion, cookiesConfigured: getCookiesFile() !== null }),
+        // Produção (site público): só contagens; em desenvolvimento, por proxy (URLs sempre mascaradas).
+        proxies: proxyPool().enabled ? proxyPool().stats(!config.isProd) : null,
         activeJobs: activeJobs(),
         uptime: Math.round(process.uptime()),
+        turnstileSiteKey: config.turnstile.secretKey ? (config.turnstile.siteKey ?? null) : null,
     });
 });
 
@@ -574,19 +675,28 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ValidationError) return res.status(400).json({ error: err.message });
     if (err?.type === "entity.too.large") return res.status(413).json({ error: "Requisição muito grande." });
     if (err instanceof SyntaxError) return res.status(400).json({ error: "JSON inválido." });
-    console.error("[api]", err);
-    res.status(500).json({ error: err?.message || "Erro interno." });
+    if (err instanceof PublicError) return res.status(err.status).json({ error: err.message });
+    // Detalhes só no log: a mensagem pode ter caminhos, comandos ou a URL do proxy.
+    const requestId = crypto.randomUUID();
+    console.error(`[api] ${requestId}`, maskUrlCredentials(err?.stack || String(err)));
+    res.status(500).json({ error: "Erro interno. Tente novamente mais tarde.", requestId });
 });
 
 // ---------- Boot ----------
 fs.mkdirSync(config.storage.dataDir, { recursive: true });
 sweepOrphans(0);
 getCookiesFile();
+proxyPool().startHealthChecks();
 
 const server = app.listen(config.server.port, config.server.host, async () => {
     const version = await getYtDlpVersion();
     console.log(`Servidor em http://localhost:${config.server.port} (${config.env})`);
     console.log(`yt-dlp: ${version ?? "NÃO ENCONTRADO — defina YTDLP_PATH"} · cookies: ${getCookiesFile() ? "sim" : "não"}`);
+    const pool = proxyPool();
+    console.log(
+        `proxies: ${pool.enabled ? `${pool.size} (checagem ${config.proxy.healthcheck ? "ligada" : "desligada"})` : "nenhum — saída direta"}` +
+            ` · PO token: ${config.ytdlp.potProviderUrl ? "bgutil" : config.ytdlp.poToken ? "manual" : "não"}`
+    );
     if (!fs.existsSync(path.join(config.server.publicDir, "index.html"))) {
         console.warn("Frontend não encontrado em public/. Rode `npm run build` (ou use `npm run dev`).");
     }

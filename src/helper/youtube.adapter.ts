@@ -18,7 +18,9 @@ import { renameWithRetry, removeQuietly } from "./fsRetry";
 import { writeTags } from "./tags";
 import { musicNext } from "./ytmusic";
 import { isVideoId } from "./validation";
-import { type RunResult, buildArgs, explainYtDlpError, runYtDlp } from "./ytdlp";
+import { type Lease, proxyPool } from "./proxyPool";
+import { PublicError, maskUrlCredentials } from "./security";
+import { type RunResult, type YtDlpErrorKind, buildArgs, classifyYtDlpError, explainYtDlpError, runYtDlp } from "./ytdlp";
 
 export function formatDuration(seconds?: number | string | null): string {
     if (!seconds) return "--:--";
@@ -282,20 +284,49 @@ function logMetadataFailure(result: RunResult) {
     if (explained && !/indisponível/.test(explained)) console.warn(`[metadata] ${explained}`);
 }
 
+/**
+ * Roda o yt-dlp com um proxy do pool. Se a execução inteira for barrada por bloqueio anti-bot ou
+ * erro do proxy (nenhuma linha recebida), repete UMA vez por outro proxy.
+ */
+async function runWithProxy(
+    scope: string,
+    run: (lease: Lease | null) => Promise<{ result: RunResult; received: number }>
+): Promise<RunResult> {
+    const pool = proxyPool();
+    let lease = pool.acquire(scope);
+    let { result, received } = await run(lease);
+    if (received === 0 && result.failure && (result.failure.kind === "bot" || result.failure.kind === "proxy") && pool.canSwap(lease)) {
+        console.warn(`[${scope}] ${result.failure.kind} via ${lease?.id}; repetindo por outro proxy`);
+        lease = pool.acquire(scope, lease ? [lease.id] : []);
+        ({ result } = await run(lease));
+    }
+    return result;
+}
+
 async function streamInfos(targets: string[], onInfo: (info: any) => void, signal?: AbortSignal) {
     if (targets.length === 0) return null;
     const startedAt = Date.now();
     try {
-        const result = await runYtDlp(buildArgs(["--skip-download", "--no-playlist", "--ignore-errors", "--dump-json"], targets), {
-            timeoutMs: config.ytdlp.topicLookupTimeoutMs * targets.length,
-            signal,
-            onStdoutLine: (line) => {
-                try {
-                    onInfo(JSON.parse(line));
-                } catch {
-                    // linha não-JSON
+        const result = await runWithProxy("metadata", async (lease) => {
+            let received = 0;
+            const result = await runYtDlp(
+                buildArgs(["--skip-download", "--no-playlist", "--ignore-errors", "--dump-json"], targets, undefined, undefined, { lease }),
+                {
+                    timeoutMs: config.ytdlp.topicLookupTimeoutMs * targets.length,
+                    signal,
+                    lease,
+                    onStdoutLine: (line) => {
+                        try {
+                            const info = JSON.parse(line);
+                            received++;
+                            onInfo(info);
+                        } catch {
+                            // linha não-JSON
+                        }
+                    },
                 }
-            },
+            );
+            return { result, received };
         });
         logMetadataFailure(result);
         if (!result.aborted) {
@@ -399,42 +430,49 @@ export async function listPlaylist(url: string, signal?: AbortSignal): Promise<V
     const seen = new Set<string>();
     const startedAt = Date.now();
 
-    const result = await runYtDlp(
-        buildArgs(
-            [
-                "--flat-playlist",
-                "--ignore-errors",
-                "--dump-json",
-                ...(config.limits.maxPlaylistItems > 0 ? ["--playlist-end", String(config.limits.maxPlaylistItems)] : []),
-            ],
-            url
-        ),
-        {
-            timeoutMs: config.ytdlp.playlistTimeoutMs,
-            signal,
-            onStdoutLine: (line) => {
-                try {
-                    const video = parseYtDlpVideo(JSON.parse(line));
-                    if (video && !seen.has(video.id)) {
-                        seen.add(video.id);
-                        videos.push(video);
+    const result = await runWithProxy("playlist", async (lease) => {
+        const result = await runYtDlp(
+            buildArgs(
+                [
+                    "--flat-playlist",
+                    "--ignore-errors",
+                    "--dump-json",
+                    ...(config.limits.maxPlaylistItems > 0 ? ["--playlist-end", String(config.limits.maxPlaylistItems)] : []),
+                ],
+                url,
+                undefined,
+                undefined,
+                { lease }
+            ),
+            {
+                timeoutMs: config.ytdlp.playlistTimeoutMs,
+                signal,
+                lease,
+                onStdoutLine: (line) => {
+                    try {
+                        const video = parseYtDlpVideo(JSON.parse(line));
+                        if (video && !seen.has(video.id)) {
+                            seen.add(video.id);
+                            videos.push(video);
+                        }
+                    } catch {
+                        // linha não-JSON
                     }
-                } catch {
-                    // linha não-JSON
-                }
-            },
-        }
-    );
+                },
+            }
+        );
+        return { result, received: videos.length };
+    });
 
     if (!result.aborted) {
         logStage({ stage: "list", durationMs: Date.now() - startedAt, ok: videos.length > 0, items: videos.length });
     }
     if (videos.length === 0) {
         if (result.aborted) return [];
-        if (result.timedOut) throw new Error("Tempo esgotado ao buscar a playlist.");
+        if (result.timedOut) throw new PublicError("Tempo esgotado ao buscar a playlist.", 504);
         const explained = explainYtDlpError(result.stderr);
-        if (explained) throw new Error(explained);
-        if (result.code !== 0) console.error("[yt-dlp playlist]", result.stderr.slice(-1000));
+        if (explained) throw new PublicError(explained, 502);
+        if (result.code !== 0) console.error("[yt-dlp playlist]", maskUrlCredentials(result.stderr.slice(-1000)));
         return [];
     }
 
@@ -473,37 +511,51 @@ export interface DownloadCallbacks {
     signal?: AbortSignal;
     /** Número da tentativa (1 = primeira), só para logs/métricas. */
     attempt?: number;
+    /** Proxy desta tentativa (o mesmo IP do começo ao fim: o link do áudio é atrelado a ele). */
+    lease?: Lease | null;
+    /** Força outro player_client nesta tentativa (após erro de PO token/extrator). */
+    playerClient?: string;
 }
 
 const PROGRESS_RE = /\[download\]\s+([\d.]+)%/;
 
 /**
  * Falha de download. `retryable` indica se vale tentar de novo (403 passageiro, timeout,
- * arquivo bloqueado no Windows...) ou não (vídeo privado, bloqueio anti-bot, cancelamento).
+ * arquivo bloqueado no Windows...) ou não (vídeo privado, cancelamento). `swapProxy`: a próxima
+ * tentativa deve sair por outro proxy (bloqueio anti-bot, 429, proxy fora do ar).
  */
 export class DownloadError extends Error {
     constructor(
         message: string,
         readonly retryable: boolean,
         /** O vídeo não existe mais/está privado: vale procurar um equivalente. */
-        readonly unavailable = false
+        readonly unavailable = false,
+        readonly kind: YtDlpErrorKind = "unknown",
+        readonly swapProxy = false
     ) {
         super(message);
         this.name = "DownloadError";
     }
 }
 
-/** Erros do yt-dlp que costumam passar numa nova tentativa. */
+/** Erros locais (não do YouTube) que costumam passar numa nova tentativa. */
 const TRANSIENT_RE =
-    /HTTP Error (403|5\d\d)|WinError (5|32)\b|Permission denied|Acesso negado|being used by another process|Connection (reset|aborted|refused)|timed out|Read timed out|IncompleteRead|unable to download video data|did not get any data blocks|Postprocessing/i;
+    /WinError (5|32)\b|Permission denied|Acesso negado|being used by another process|Postprocessing/i;
 
 export function classifyYtDlpFailure(stderr: string, code: number | null): DownloadError {
-    const explained = explainYtDlpError(stderr);
-    // Mensagens conhecidas (privado, anti-bot, 429) não melhoram tentando de novo agora.
-    if (explained) return new DownloadError(explained, false, /Private video|Video unavailable/i.test(stderr));
-    const last = stderr.trim().split(/\r?\n/).filter((l) => /ERROR/.test(l)).pop() ?? stderr.slice(-300).trim();
-    return new DownloadError(`yt-dlp saiu com código ${code}: ${last}`, TRANSIENT_RE.test(stderr));
+    const f = classifyYtDlpError(stderr);
+    if (f.kind !== "unknown") {
+        // Sem proxy para trocar, bloqueio/429 não melhoram tentando de novo agora (decisão do chamador).
+        const retryable = f.retryable && !f.swapProxy;
+        const message = ["forbidden", "network"].includes(f.kind) ? `${f.hint} (${lastError(stderr)})` : f.hint;
+        return new DownloadError(message, retryable, f.kind === "unavailable", f.kind, f.swapProxy);
+    }
+    return new DownloadError(`yt-dlp saiu com código ${code}: ${lastError(stderr)}`, TRANSIENT_RE.test(stderr));
 }
+
+// A mensagem vai para o navegador (SSE): nunca pode levar usuário/senha do proxy.
+const lastError = (stderr: string) =>
+    maskUrlCredentials(stderr.trim().split(/\r?\n/).filter((l) => /ERROR/.test(l)).pop() ?? stderr.slice(-300).trim());
 
 /** O yt-dlp não conseguiu trocar o arquivo final (bloqueado no Windows)? */
 const LOCKED_RENAME_RE = /WinError (5|32)\b|Permission denied|Acesso negado|being used by another process/i;
@@ -522,6 +574,25 @@ export function removePartialFiles(folder: string, filename: string, keepMp3 = f
         removeQuietly(path.join(folder, file));
     }
 }
+
+/**
+ * Caminho para o `-o` do yt-dlp. O `-o` é um template: `%(campo)s` no nome da faixa (título editado
+ * pelo usuário) seria expandido pelo yt-dlp, então todo `%` literal vira `%%`.
+ * `filename` deve vir de `safeFilename` (já sem separadores e limitado em bytes).
+ */
+export function outputTemplate(folder: string, filename: string): string {
+    return `${path.join(folder, filename).replace(/%/g, "%%")}.%(ext)s`;
+}
+
+/** Filtro do yt-dlp que pula vídeos longos demais (e transmissões ao vivo, que não terminam). */
+export function durationFilter(maxSeconds: number): string[] {
+    return maxSeconds > 0 ? ["--match-filter", `!is_live & duration <=? ${maxSeconds}`] : [];
+}
+
+const FILTERED_RE = /does not pass filter/i;
+
+export const durationLimitMessage = (maxSeconds: number) =>
+    `Faixa mais longa que o limite de ${Math.round(maxSeconds / 60)} min do servidor.`;
 
 /** Baixa uma faixa como MP3 com as tags informadas. Entradas já devem estar validadas. */
 export async function downloadMP3(
@@ -544,13 +615,24 @@ export async function downloadMP3(
             "0",
             "--embed-thumbnail",
             "--no-keep-video",
+            // Só áudio (opus 251 / m4a 140): nunca baixa vídeo à toa — economiza banda do proxy.
+            "-f",
+            "bestaudio[acodec!=none][vcodec=none]/251/140/bestaudio/best",
+            "--concurrent-fragments",
+            "1",
+            ...durationFilter(config.limits.maxVideoDurationSeconds),
             "-o",
-            path.join(downloadFolder, `${filename}.%(ext)s`),
+            outputTemplate(downloadFolder, filename),
         ],
-        url
+        url,
+        undefined,
+        undefined,
+        { lease: callbacks?.lease, playerClient: callbacks?.playerClient }
     );
 
+    let filtered = false;
     const onLine = (line: string) => {
+        if (FILTERED_RE.test(line)) filtered = true;
         const m = line.match(PROGRESS_RE);
         if (m && callbacks?.onProgress) callbacks.onProgress(parseFloat(m[1]), line.trim());
     };
@@ -562,6 +644,7 @@ export async function downloadMP3(
         onStdoutLine: onLine,
         onStderrLine: onLine,
         signal: callbacks?.signal,
+        lease: callbacks?.lease,
     });
 
     if (result.aborted) throw new DownloadError("Download cancelado.", false);
@@ -577,7 +660,12 @@ export async function downloadMP3(
         });
     if (result.timedOut) {
         logDownload(false);
-        throw new DownloadError("Tempo esgotado no download.", true);
+        throw new DownloadError("Tempo esgotado no download.", true, false, "network");
+    }
+    // Pulado pelo --match-filter: o yt-dlp sai com código 0 sem gerar arquivo.
+    if (filtered) {
+        logDownload(false);
+        throw new DownloadError(durationLimitMessage(config.limits.maxVideoDurationSeconds), false);
     }
 
     if (result.code !== 0) {

@@ -1,5 +1,10 @@
+# Imagens base fixadas por digest (o Dependabot atualiza tag + digest juntos).
+# Deno 2.9.9: runtime JS que o yt-dlp usa nos desafios do YouTube. O digest garante o binário
+# (substitui o antigo "curl https://deno.land/install.sh | sh", sem verificação).
+FROM denoland/deno:bin-2.9.9@sha256:74bca2de49326b26819757c96ba4f88a1dc38e4e63e02793a34891a5f5e704b9 AS deno
+
 # ---------- Build (frontend + backend) ----------
-FROM node:24-bookworm-slim AS build
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
 WORKDIR /app
 
 COPY package*.json ./
@@ -12,33 +17,43 @@ RUN npm run build && npm prune --omit=dev
 
 
 # ---------- Runtime ----------
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
+# HOME/caches apontam para áreas graváveis: a raiz do container é somente leitura (deploy/compose.yml).
+#   /tmp        tmpfs (cookies, arquivos temporários do pip/ffmpeg)
+#   /data       volume (downloads, cache do yt-dlp/deno, yt-dlp atualizado)
 ENV NODE_ENV=production \
     PATH="/opt/venv/bin:/usr/local/bin:$PATH" \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/data/.cache \
+    DENO_DIR=/data/.cache/deno \
+    YTDLP_UPDATE_DIR=/data/ytdlp \
+    PYTHONPATH=/data/ytdlp/current
 
-# ffmpeg para conversão em MP3; python para o yt-dlp; deno como runtime JS
-# (o yt-dlp precisa de um runtime JS para resolver os desafios do YouTube).
+# ffmpeg para conversão em MP3; python para o yt-dlp.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg python3 python3-venv ca-certificates curl unzip \
-    && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh \
-    && apt-get purge -y unzip && apt-get autoremove -y \
+        ffmpeg python3 python3-venv ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# venv gravável pelo usuário da aplicação para permitir auto-update no start
-RUN python3 -m venv /opt/venv \
-    && pip install -U "yt-dlp[default]" \
-    && useradd --create-home --uid 10001 app \
-    && chown -R app:app /opt/venv
+COPY --from=deno /deno /usr/local/bin/deno
 
+# venv do root (só leitura para o app). Atualizações do yt-dlp vão para /data (ver entrypoint.sh).
+COPY requirements.txt /opt/requirements.txt
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install -r /opt/requirements.txt \
+    && useradd --no-create-home --home-dir /tmp --uid 10001 app \
+    && deno --version
+
+# Código da aplicação pertence ao root: o processo (uid 10001) só lê.
 WORKDIR /app
-COPY --from=build --chown=app:app /app/node_modules ./node_modules
-COPY --from=build --chown=app:app /app/dist ./dist
-COPY --from=build --chown=app:app /app/public ./public
-COPY --chown=app:app package.json entrypoint.sh ./
-RUN chmod +x entrypoint.sh
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/public ./public
+COPY package.json entrypoint.sh ./
+RUN chmod 755 entrypoint.sh && chmod -R a+rX /app /opt/venv
 
 USER app
 EXPOSE 3000
