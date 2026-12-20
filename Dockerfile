@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # venv gravável pelo usuário da aplicação para permitir auto-update no start
 RUN python3 -m venv /opt/venv \
     && pip install -U "yt-dlp[default]" \
+    && pip install "bgutil-ytdlp-pot-provider==2.0.2" \
     && useradd --create-home --uid 10001 app \
     && chown -R app:app /opt/venv
 

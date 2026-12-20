@@ -19,6 +19,8 @@ services:
       NODE_ENV: production
       PORT: "3000"
       DATA_DIR: /data
+      # PO tokens gerados pelo serviço bgutil abaixo (plugin instalado na imagem).
+      YTDLP_POT_PROVIDER_URL: http://bgutil:4416
     volumes:
       - /opt/apps/mp3/data:/data
     # Só no loopback da VM (inalcançável de fora). A 3000 já é do BTC, por isso a 3001.
@@ -33,9 +35,27 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
-    networks: [apps-net]
+    depends_on: [bgutil]
+    networks: [apps-net, pot]
+
+  # Gera PO tokens para o yt-dlp (reduz "Sign in to confirm you're not a bot" e 403).
+  # Sem "ports" e numa rede só dele com o mp3-app (o BTC e o cloudflared não o alcançam).
+  # O plugin repassa o proxy de cada requisição, então ele também sai pelo proxy. A tag acompanha
+  # a versão do plugin instalada no Dockerfile.
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    container_name: mp3-bgutil
+    init: true
+    mem_limit: 256m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+    networks: [pot]
 
 networks:
+  # Rede privada mp3-app <-> bgutil.
+  pot: {}
   # Rede compartilhada com o cloudflared (já criada no deploy do BTC).
   apps-net:
     external: true
