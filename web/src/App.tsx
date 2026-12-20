@@ -10,6 +10,12 @@ import {
 import { loadHistory, saveHistory } from "./lib/history";
 import { canAlias, loadAliases, loadEdits, saveAliases, saveEdits } from "./lib/edits";
 import { computeOverallPercent } from "./lib/progress";
+import { filterTracks } from "./lib/filter";
+import { plural, pluralWord } from "./lib/plural";
+import { UI_TEXT, toUiError, uiErrorText } from "./lib/errors";
+import { clearJob, loadJob, saveJob, type JobVideo } from "./lib/jobSession";
+import { applyTheme, loadTheme, nextTheme, saveTheme, THEME_LABEL, type ThemePref } from "./lib/theme";
+import { useIsTouch } from "./hooks/useMediaQuery";
 import {
     BULK_FIELDS,
     hasSavedEdits,
@@ -26,15 +32,46 @@ import {
 import type { DownloadProgressEvent, EditableField, ViewFilter } from "./types";
 import { DownloadBar, type ReadyZip } from "./components/DownloadBar";
 import { HistoryDrawer } from "./components/HistoryDrawer";
-import { IconClock } from "./components/Icons";
-import { ProgressPanel, type JobView, type LogLine } from "./components/ProgressPanel";
+import { IconClock, IconMonitor, IconMoon, IconSun } from "./components/Icons";
+import {
+    appendLog,
+    describeJob,
+    isJobRunning,
+    jobLabel,
+    ProgressPanel,
+    type JobView,
+    type LogLine,
+} from "./components/ProgressPanel";
 import { Toasts, type ToastAction, type ToastMsg } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
 import { TrackRow } from "./components/TrackRow";
 import { UrlBar } from "./components/UrlBar";
 
 const now = () => new Date().toLocaleTimeString("pt-BR");
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const line = (text: string, kind?: LogLine["kind"]): LogLine => ({ time: now(), text, kind });
+
+export const APP_TITLE = "MP3 Downloader";
+const HINT_KEY = "mp3dl_hint_seen_v1";
+const NOTIFY_KEY = "mp3dl_notify";
+/** Intervalo mínimo entre anúncios de progresso ao leitor de tela. */
+const ANNOUNCE_EVERY_MS = 15_000;
+
+const readFlag = (key: string) => {
+    try {
+        return localStorage.getItem(key) === "1";
+    } catch {
+        return false;
+    }
+};
+const writeFlag = (key: string, on: boolean) => {
+    try {
+        if (on) localStorage.setItem(key, "1");
+        else localStorage.removeItem(key);
+    } catch {
+        // ignora
+    }
+};
+const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
 export function App() {
     const [state, dispatch] = useReducer(tracksReducer, undefined, () =>
@@ -42,17 +79,37 @@ export function App() {
     );
     const stateRef = useRef(state);
     stateRef.current = state;
+    const touch = useIsTouch();
     const [loading, setLoading] = useState(false);
     const [loaded, setLoaded] = useState(false);
+    const [playlistTitle, setPlaylistTitle] = useState<string | undefined>();
     const [historyOpen, setHistoryOpen] = useState(false);
     const [job, setJob] = useState<JobView | null>(null);
+    const jobRef = useRef(job);
+    jobRef.current = job;
     const [toasts, setToasts] = useState<ToastMsg[]>([]);
+    const [failedIds, setFailedIds] = useState<string[]>([]);
+    const [theme, setTheme] = useState<ThemePref>(loadTheme);
+    const [notifyOn, setNotifyOn] = useState(() => notifySupported() && readFlag(NOTIFY_KEY));
+    const notifyRef = useRef(notifyOn);
+    notifyRef.current = notifyOn;
+    const [hintSeen, setHintSeen] = useState(() => readFlag(HINT_KEY));
+    const [announcement, setAnnouncement] = useState("");
     const unsubscribe = useRef<(() => void) | null>(null);
     const playlistAbort = useRef<AbortController | null>(null);
     /** Job do servidor cujo ZIP (pronto ou em produção) pertence a esta página. */
     const serverJobId = useRef<string | null>(null);
+    /** Último pedido de download — para "Tentar de novo" e "Tentar de novo as que falharam". */
+    const lastRequest = useRef<{ videos: JobVideo[]; zipName?: string } | null>(null);
+    /** Incrementa a cada download iniciado/cancelado: respostas atrasadas de um pedido antigo são ignoradas. */
+    const jobGeneration = useRef(0);
     const [readyZip, setReadyZip] = useState<ReadyZip | null>(null);
     const closeHistory = useCallback(() => setHistoryOpen(false), []);
+
+    useEffect(() => {
+        applyTheme(theme);
+        saveTheme(theme);
+    }, [theme]);
 
     /** Descarta o ZIP guardado no servidor (ao trocar de playlist, iniciar outro download ou sair). */
     const discardZip = useCallback((onUnload = false) => {
@@ -61,10 +118,32 @@ export function App() {
         if (!onUnload) setReadyZip(null);
     }, []);
 
+    /*
+     * Sair da página:
+     * - Download em andamento: o navegador pede confirmação (beforeunload). Se a pessoa sair mesmo assim,
+     *   o job NÃO é cancelado: "pagehide" não distingue recarregar de fechar, e um F5 precisa poder retomar
+     *   (o jobId fica na sessionStorage). Se a aba foi fechada de vez, o servidor termina o job e o expira
+     *   sozinho (JOB_TTL) — custo pequeno para um app de poucos usuários, em troca de não perder um download
+     *   longo por um recarregamento acidental.
+     * - ZIP já pronto: ele já foi entregue ao navegador, então é descartado no servidor como antes.
+     */
     useEffect(() => {
-        const onPageHide = () => discardZip(true);
+        const onBeforeUnload = (e: BeforeUnloadEvent) => {
+            if (!isJobRunning(jobRef.current)) return;
+            e.preventDefault();
+            e.returnValue = "";
+        };
+        const onPageHide = (e: PageTransitionEvent) => {
+            if (e.persisted) return; // foi para o bfcache: a página pode voltar intacta
+            if (isJobRunning(jobRef.current)) return;
+            discardZip(true);
+        };
+        window.addEventListener("beforeunload", onBeforeUnload);
         window.addEventListener("pagehide", onPageHide);
-        return () => window.removeEventListener("pagehide", onPageHide);
+        return () => {
+            window.removeEventListener("beforeunload", onBeforeUnload);
+            window.removeEventListener("pagehide", onPageHide);
+        };
     }, [discardZip]);
 
     useEffect(() => saveHistory(state.history), [state.history]);
@@ -79,14 +158,11 @@ export function App() {
     );
 
     const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
-    const toast = useCallback(
-        (text: string, kind: ToastMsg["kind"] = "info", actions?: ToastAction[]) => {
-            const id = Date.now() + Math.random();
-            setToasts((t) => [...t, { id, text, kind, actions }]);
-            setTimeout(() => dismissToast(id), actions?.length ? 10_000 : 4000);
-        },
-        [dismissToast]
-    );
+    /** O tempo de cada aviso fica no componente Toast (pausa com hover/foco; erros ficam até fechar). */
+    const toast = useCallback((text: string, kind: ToastMsg["kind"] = "info", actions?: ToastAction[]) => {
+        const id = Date.now() + Math.random();
+        setToasts((t) => [...t, { id, text, kind, actions }]);
+    }, []);
 
     const isDownloaded = useMemo(() => isDownloadedIn(state.history), [state.history]);
     const similarTo = useMemo(() => similarIn(state.history), [state.history]);
@@ -95,25 +171,71 @@ export function App() {
         () => state.videos.filter((v) => state.selected.has(v.id) && similarTo(v)).map((v) => v.id),
         [state.videos, state.selected, similarTo]
     );
-    const visible = useMemo(() => visibleTracks(state), [state]);
+    // Só recalcula quando a lista, o filtro ou o histórico mudam (não a cada seleção).
+    const visible = useMemo(
+        () => filterTracks(state.videos, state.query, state.view, isDownloaded),
+        [state.videos, state.query, state.view, isDownloaded]
+    );
     const counts = useMemo(() => {
         const downloaded = state.videos.filter((v) => isDownloaded(v)).length;
         return { all: state.videos.length, new: state.videos.length - downloaded, downloaded };
     }, [state.videos, isDownloaded]);
-    const visibleSelected = visible.filter((v) => state.selected.has(v.id)).length;
+    const visibleSelected = useMemo(
+        () => visible.reduce((n, v) => n + (state.selected.has(v.id) ? 1 : 0), 0),
+        [visible, state.selected]
+    );
+    const failedSet = useMemo(() => new Set(failedIds), [failedIds]);
     const historyCount = Object.keys(state.history).length;
-    const jobRunning = job !== null && job.status !== "completed" && job.status !== "error";
+    const jobRunning = isJobRunning(job);
 
     const pendingCount = useMemo(
         () => state.videos.filter((v) => v.metadataSource === "pending").length,
         [state.videos]
     );
 
+    // --- Título da aba e anúncios para leitor de tela ---
+    useEffect(() => {
+        if (!job || !jobRunning) {
+            document.title = APP_TITLE;
+            return;
+        }
+        const prefix = job.status === "queued" ? "Na fila" : `${job.percent}% · ${jobLabel(job)}`;
+        document.title = `${prefix} — ${APP_TITLE}`;
+    }, [job, jobRunning]);
+    useEffect(() => () => void (document.title = APP_TITLE), []);
+
+    const announced = useRef({ key: "", at: 0 });
+    useEffect(() => {
+        if (!job) {
+            announced.current = { key: "", at: 0 };
+            return;
+        }
+        const label = jobLabel(job);
+        const statusKey = `${job.status}|${label}|${job.queuePosition ?? ""}`;
+        const prev = announced.current;
+        const changed = !prev.key.startsWith(statusKey + "#") && prev.key !== statusKey;
+        let text: string | null = null;
+        if (changed) {
+            text =
+                job.status === "queued"
+                    ? `Na fila, posição ${job.queuePosition ?? "?"}`
+                    : job.status === "downloading"
+                      ? `Baixando, faixa ${Math.min(job.index + 1, job.total)} de ${job.total}`
+                      : `${label}. ${describeJob(job)}`;
+        } else if (job.status === "downloading" && Date.now() - prev.at >= ANNOUNCE_EVERY_MS && !prev.key.endsWith(`#${job.index}`)) {
+            text = `Faixa ${Math.min(job.index + 1, job.total)} de ${job.total}`;
+        }
+        if (text) {
+            announced.current = { key: `${statusKey}#${job.index}`, at: Date.now() };
+            setAnnouncement(text);
+        }
+    }, [job]);
+
     // --- Playlist ---
     // A lista aparece assim que o servidor a envia; os metadados chegam faixa a faixa em seguida.
     const loadPlaylist = async (url: string) => {
         if (jobRunning) {
-            toast("Aguarde o download atual terminar antes de buscar outra playlist.", "error");
+            toast(UI_TEXT.waitCurrentJob, "error");
             return;
         }
         discardZip();
@@ -126,9 +248,11 @@ export function App() {
             await streamPlaylist(
                 url,
                 {
-                    onList: (videos) => {
+                    onList: (videos, _pending, title) => {
                         selectionAnchor.current = null;
                         dispatch({ type: "loaded", videos });
+                        setFailedIds([]);
+                        setPlaylistTitle(title);
                         setLoaded(true);
                         setLoading(false);
                     },
@@ -137,7 +261,7 @@ export function App() {
                 controller.signal
             );
         } catch (err) {
-            toast(err instanceof Error ? err.message : "Falha ao buscar a playlist.", "error");
+            toast(uiErrorText(toUiError(err, UI_TEXT.playlistFailed)), "error");
         } finally {
             if (playlistAbort.current === controller) {
                 playlistAbort.current = null;
@@ -145,6 +269,13 @@ export function App() {
                 if (!controller.signal.aborted) dispatch({ type: "metadataFinished" });
             }
         }
+    };
+
+    const cancelPlaylist = () => {
+        playlistAbort.current?.abort();
+        playlistAbort.current = null;
+        setLoading(false);
+        dispatch({ type: "metadataFinished" });
     };
 
     // --- Row callbacks (estáveis para o memo de TrackRow) ---
@@ -175,7 +306,7 @@ export function App() {
             if (targets.length <= 1 && !createsRule) return;
 
             const what = field === "author" ? "Artista" : "Álbum";
-            const where = targets.length > 1 ? ` em ${targets.length} faixas` : "";
+            const where = targets.length > 1 ? ` em ${plural(targets.length, "faixa", "faixas")}` : "";
             const future = createsRule ? " Vale também para as próximas playlists." : "";
             toast(`${what} “${before}” → “${to}”${where}.${future}`, "info", [
                 {
@@ -192,13 +323,29 @@ export function App() {
     }, []);
 
     // --- Download ---
-    const appendLog = (j: JobView, text: string, kind?: LogLine["kind"]): JobView => {
-        const last = j.logs[j.logs.length - 1];
-        if (last && last.text === text) return j;
-        return { ...j, logs: [...j.logs, { time: now(), text, kind }] };
+    const notifyDone = (view: JobView) => {
+        if (!notifyRef.current || !notifySupported() || Notification.permission !== "granted") return;
+        if (!document.hidden) return;
+        try {
+            new Notification(jobLabel(view), { body: describeJob(view), tag: "mp3dl-job", icon: "/icon-192.png" });
+        } catch {
+            // alguns navegadores móveis só aceitam notificações via service worker
+        }
     };
 
-    const handleEvent = (event: DownloadProgressEvent, ids: string[]) => {
+    // Aviso do sistema quando o job termina (só se a aba estiver em segundo plano).
+    const prevStatus = useRef<JobView["status"] | null>(null);
+    useEffect(() => {
+        const status = job?.status ?? null;
+        const was = prevStatus.current;
+        prevStatus.current = status;
+        if (job && (status === "completed" || status === "error") && was && was !== status && isJobRunning({ status: was })) {
+            notifyDone(job);
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [job?.status]);
+
+    const handleEvent = (event: DownloadProgressEvent, videos: JobVideo[]) => {
         setJob((prev) => {
             if (!prev) return prev;
             let next: JobView = {
@@ -210,7 +357,12 @@ export function App() {
                 current: event.currentVideo ? `${event.currentVideo.author} — ${event.currentVideo.title}` : prev.current,
                 message: event.message,
                 downloadUrl: event.downloadUrl ?? prev.downloadUrl,
+                queuePosition: event.status === "queued" ? event.queuePosition : undefined,
+                failedIds: event.failedIds ?? prev.failedIds,
             };
+            if (event.status === "queued" && event.queuePosition) {
+                next = appendLog(next, line(`Na fila · posição ${event.queuePosition}`));
+            }
             if (event.message) {
                 const kind =
                     event.status === "error" || event.message.startsWith("Falha em")
@@ -218,16 +370,18 @@ export function App() {
                         : event.status === "completed"
                           ? "success"
                           : undefined;
-                next = appendLog(next, event.message, kind);
+                next = appendLog(next, line(event.message, kind));
             }
             return next;
         });
 
+        if (event.status === "completed" || event.status === "error") clearJob();
         if (event.status === "completed") {
             // Só as faixas que entraram no ZIP vão para o histórico; as que falharam continuam selecionáveis.
             const failed = new Set(event.failedIds ?? []);
-            const ok = ids.filter((id) => !failed.has(id));
-            dispatch({ type: "markDownloaded", ids: ok });
+            const ok = videos.filter((v) => !failed.has(v.id));
+            dispatch({ type: "markDownloaded", ids: ok.map((v) => v.id), videos: ok });
+            setFailedIds([...failed]);
             if (event.downloadUrl) {
                 setReadyZip({ url: event.downloadUrl, count: ok.length });
                 triggerBrowserDownload(event.downloadUrl);
@@ -235,10 +389,34 @@ export function App() {
         }
     };
 
-    const download = async (zipName: string | undefined) => {
-        const videos = selectedVideos(state);
-        if (videos.length === 0 || jobRunning || pendingCount > 0) return;
-        const ids = videos.map((v) => v.id);
+    /** Assina o progresso. `resumed`: retomando depois de recarregar — se o job sumiu, some em silêncio. */
+    const follow = (jobId: string, videos: JobVideo[], resumed = false) => {
+        let gotEvent = false;
+        unsubscribe.current?.();
+        unsubscribe.current = subscribeProgress(jobId, {
+            onEvent: (e) => {
+                gotEvent = true;
+                handleEvent(e, videos);
+            },
+            onConnectionError: (closed) => {
+                if (!closed) return; // o navegador ainda está tentando reconectar
+                clearJob();
+                if (resumed && !gotEvent) {
+                    serverJobId.current = null;
+                    setJob(null);
+                    toast(UI_TEXT.jobGone);
+                    return;
+                }
+                const message = UI_TEXT.connectionLost;
+                setJob((j) => (j && isJobRunning(j) ? appendLog({ ...j, status: "error", message }, line(message, "error")) : j));
+            },
+        });
+    };
+
+    const runJob = async (videos: JobVideo[], zipName: string | undefined) => {
+        if (videos.length === 0 || isJobRunning(jobRef.current)) return;
+        const generation = ++jobGeneration.current;
+        lastRequest.current = { videos, zipName };
 
         unsubscribe.current?.();
         discardZip(); // um novo download substitui o ZIP anterior
@@ -247,29 +425,87 @@ export function App() {
             percent: 0,
             index: 0,
             total: videos.length,
-            logs: [{ time: now(), text: `Iniciando download de ${plural(videos.length, "faixa", "faixas")}` }],
+            logs: [line(`Iniciando download de ${plural(videos.length, "faixa", "faixas")}`)],
         });
 
         try {
             const jobId = await startDownload(videos, zipName);
+            if (generation !== jobGeneration.current) {
+                discardDownload(jobId); // cancelado enquanto o pedido estava em voo
+                return;
+            }
             serverJobId.current = jobId;
-            unsubscribe.current = subscribeProgress(jobId, {
-                onEvent: (e) => handleEvent(e, ids),
-                onConnectionError: (closed) => {
-                    if (!closed) return; // o navegador ainda está tentando reconectar
-                    const message = "Conexão com o servidor perdida. O download foi interrompido.";
-                    setJob((j) =>
-                        j && (j.status === "starting" || j.status === "pending" || j.status === "downloading" || j.status === "zipping")
-                            ? appendLog({ ...j, status: "error", message }, message, "error")
-                            : j
-                    );
-                },
-            });
+            saveJob({ jobId, videos, zipName, startedAt: Date.now() });
+            follow(jobId, videos);
         } catch (err) {
-            const message = err instanceof Error ? err.message : "Falha ao iniciar o download.";
-            setJob((j) => (j ? appendLog({ ...j, status: "error", message }, message, "error") : j));
+            if (generation !== jobGeneration.current) return;
+            const error = toUiError(err, UI_TEXT.downloadFailed);
+            const retryAt = error.retryAfter ? Date.now() + error.retryAfter * 1000 : undefined;
+            setJob((j) =>
+                j ? appendLog({ ...j, status: "error", error, retryAt, message: error.message }, line(uiErrorText(error), "error")) : j
+            );
         }
     };
+
+    const toJobVideo = (v: JobVideo): JobVideo => ({
+        id: v.id,
+        url: v.url,
+        title: v.title,
+        author: v.author,
+        rawAlbum: v.rawAlbum,
+        originalId: v.originalId,
+    });
+
+    const download = (zipName: string | undefined) => {
+        if (pendingCount > 0) return;
+        void runJob(selectedVideos(state).map(toJobVideo), zipName);
+    };
+
+    const retryLast = () => {
+        const req = lastRequest.current;
+        if (req) void runJob(req.videos, req.zipName);
+    };
+
+    const retryFailed = () => {
+        const req = lastRequest.current;
+        if (!req || failedIds.length === 0) return;
+        const failed = new Set(failedIds);
+        // Usa os dados atuais da lista (edições feitas depois) quando a faixa ainda está nela.
+        const current = new Map(state.videos.map((v) => [v.id, v]));
+        const videos = req.videos.filter((v) => failed.has(v.id)).map((v) => toJobVideo(current.get(v.id) ?? v));
+        void runJob(videos, req.zipName);
+    };
+
+    const cancelJob = () => {
+        jobGeneration.current++;
+        unsubscribe.current?.();
+        unsubscribe.current = null;
+        discardZip();
+        clearJob();
+        setJob(null);
+        toast("Download cancelado.");
+    };
+
+    // Recarregou a página com um download em andamento: volta a acompanhar o mesmo job.
+    useEffect(() => {
+        const saved = loadJob();
+        if (!saved) return;
+        serverJobId.current = saved.jobId;
+        lastRequest.current = { videos: saved.videos, zipName: saved.zipName };
+        setJob({
+            status: "starting",
+            percent: 0,
+            index: 0,
+            total: saved.videos.length,
+            logs: [line("Retomando o download em andamento…")],
+        });
+        follow(saved.jobId, saved.videos, true);
+        return () => {
+            unsubscribe.current?.();
+            unsubscribe.current = null;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     const redownloadZip = async () => {
         if (!readyZip) return;
@@ -278,8 +514,25 @@ export function App() {
         } else {
             setReadyZip(null);
             serverJobId.current = null;
-            toast("O ZIP expirou no servidor. Baixe as músicas novamente.", "error");
+            toast(UI_TEXT.zipExpired, "error");
         }
+    };
+
+    const toggleNotify = async () => {
+        if (notifyOn) {
+            setNotifyOn(false);
+            writeFlag(NOTIFY_KEY, false);
+            return;
+        }
+        // Permissão pedida só aqui, no clique do botão.
+        let permission = Notification.permission;
+        if (permission === "default") permission = await Notification.requestPermission();
+        if (permission !== "granted") {
+            toast("As notificações estão bloqueadas para este site no navegador.", "error");
+            return;
+        }
+        setNotifyOn(true);
+        writeFlag(NOTIFY_KEY, true);
     };
 
     // --- Menu ---
@@ -297,7 +550,7 @@ export function App() {
             onSelect: () => {
                 const n = state.selected.size;
                 dispatch({ type: "markDownloaded", ids: [...state.selected] });
-                toast(`${plural(n, "faixa marcada", "faixas marcadas")} como baixada${n === 1 ? "" : "s"}.`);
+                toast(`${plural(n, "faixa marcada", "faixas marcadas")} como ${pluralWord(n, { one: "baixada", other: "baixadas" })}.`);
             },
         },
         {
@@ -309,35 +562,79 @@ export function App() {
         },
     ];
 
+    const ThemeIcon = theme === "light" ? IconSun : theme === "dark" ? IconMoon : IconMonitor;
+    const dismissHint = () => {
+        setHintSeen(true);
+        writeFlag(HINT_KEY, true);
+    };
+
     return (
         <div className={`app ${loaded ? "has-results" : ""}`}>
             <header className="topbar">
-                <span className="brand">mp3 downloader</span>
-                <button type="button" className="btn btn-ghost" onClick={() => setHistoryOpen(true)}>
-                    <IconClock />
-                    Histórico
-                    <span className="muted">{historyCount}</span>
-                </button>
+                <h1 className="brand">MP3 Downloader</h1>
+                <div className="topbar-actions">
+                    <button
+                        type="button"
+                        className="btn btn-ghost btn-theme"
+                        onClick={() => setTheme(nextTheme)}
+                        aria-label={`Tema: ${THEME_LABEL[theme]}. Mudar para ${THEME_LABEL[nextTheme(theme)]}`}
+                        title={`Tema: ${THEME_LABEL[theme]}`}
+                    >
+                        <ThemeIcon />
+                        <span className="btn-theme-label">{THEME_LABEL[theme]}</span>
+                    </button>
+                    <button type="button" className="btn btn-ghost" onClick={() => setHistoryOpen(true)} aria-haspopup="dialog">
+                        <IconClock />
+                        Histórico
+                        <span className="muted">{historyCount}</span>
+                    </button>
+                </div>
             </header>
 
+            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                {announcement}
+            </div>
+
             <main className="content">
-                <UrlBar compact={loaded} loading={loading} onSubmit={loadPlaylist} />
+                <UrlBar compact={loaded} loading={loading} onSubmit={loadPlaylist} onCancel={cancelPlaylist} onNotice={toast} />
 
                 {loaded && state.videos.length > 0 && (
-                    <section className="results" aria-label="Faixas">
+                    <section className="results" aria-labelledby="results-title">
                         <div className="results-head">
-                            <h2>{plural(counts.all, "faixa", "faixas")}</h2>
+                            <h2 id="results-title">{playlistTitle ?? plural(counts.all, "faixa", "faixas")}</h2>
                             <span className="muted">
-                                {counts.new} {counts.new === 1 ? "nova" : "novas"} · {counts.downloaded}{" "}
-                                {counts.downloaded === 1 ? "baixada" : "baixadas"}
+                                {playlistTitle && `${plural(counts.all, "faixa", "faixas")} · `}
+                                {counts.new} {pluralWord(counts.new, { one: "nova", other: "novas" })} · {counts.downloaded}{" "}
+                                {pluralWord(counts.downloaded, { one: "baixada", other: "baixadas" })}
                             </span>
                             {pendingCount > 0 && (
-                                <span className="metadata-progress" role="status">
+                                <span className="metadata-progress">
                                     <span className="spinner" aria-hidden />
                                     Buscando metadados · {counts.all - pendingCount} de {counts.all}
                                 </span>
                             )}
                         </div>
+
+                        {!hintSeen && (
+                            <div className="hint" role="note">
+                                <p>
+                                    {touch ? (
+                                        <>
+                                            <strong>Dica:</strong> toque numa faixa para marcar ou desmarcar. Use o lápis para editar título,
+                                            artista e álbum (as tags do MP3).
+                                        </>
+                                    ) : (
+                                        <>
+                                            <strong>Dica:</strong> clique no título, artista ou álbum para editar as tags do MP3.{" "}
+                                            <kbd>Shift</kbd> + clique seleciona um intervalo de faixas.
+                                        </>
+                                    )}
+                                </p>
+                                <button type="button" className="btn btn-sm" onClick={dismissHint}>
+                                    Entendi
+                                </button>
+                            </div>
+                        )}
 
                         <Toolbar
                             query={state.query}
@@ -364,6 +661,8 @@ export function App() {
                                         selected={state.selected.has(v.id)}
                                         downloaded={isDownloaded(v)}
                                         similar={similarTo(v)}
+                                        failed={failedSet.has(v.id)}
+                                        touch={touch}
                                         onToggle={onToggle}
                                         onEdit={onEdit}
                                         onToggleDownloaded={onToggleDownloaded}
@@ -378,10 +677,19 @@ export function App() {
             </main>
 
             {job ? (
-                <ProgressPanel job={job} onClose={() => setJob(null)} />
+                <ProgressPanel
+                    job={job}
+                    onClose={() => setJob(null)}
+                    onCancel={cancelJob}
+                    onRetry={retryLast}
+                    onRetryFailed={failedIds.length ? retryFailed : undefined}
+                    onRedownload={readyZip ? redownloadZip : undefined}
+                    notify={notifySupported() ? { enabled: notifyOn, onToggle: toggleNotify } : undefined}
+                />
             ) : (
                 <DownloadBar
                     selectedCount={state.selected.size}
+                    defaultZipName={playlistTitle}
                     waitingMessage={pendingCount > 0 ? "Aguardando metadados…" : undefined}
                     readyZip={readyZip ?? undefined}
                     onRedownload={redownloadZip}

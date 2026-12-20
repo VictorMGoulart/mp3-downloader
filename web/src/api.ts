@@ -1,11 +1,28 @@
 import type { DownloadProgressEvent, Video } from "./types";
 
 export class ApiError extends Error {
-    constructor(message: string, readonly status: number) {
+    constructor(
+        message: string,
+        readonly status: number,
+        /** Segundos do cabeçalho Retry-After (503 ocupado, 429 limite), quando enviado. */
+        readonly retryAfter?: number
+    ) {
         super(message);
         this.name = "ApiError";
     }
 }
+
+/** Converte "Retry-After" (segundos ou data HTTP) em segundos; undefined se ausente ou inválido. */
+export function parseRetryAfter(value: string | null | undefined, now = Date.now()): number | undefined {
+    if (!value) return undefined;
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    const date = Date.parse(trimmed);
+    if (Number.isNaN(date)) return undefined;
+    return Math.max(0, Math.ceil((date - now) / 1000));
+}
+
+const retryAfterOf = (response: Response) => parseRetryAfter(response.headers?.get?.("Retry-After"));
 
 async function postJson<T>(url: string, body: unknown, fallbackError: string): Promise<T> {
     let response: Response;
@@ -27,19 +44,20 @@ async function postJson<T>(url: string, body: unknown, fallbackError: string): P
     }
 
     if (!response.ok) {
-        throw new ApiError(data?.error || fallbackError, response.status);
+        throw new ApiError(data?.error || fallbackError, response.status, retryAfterOf(response));
     }
     return data as T;
 }
 
 export type PlaylistMessage =
-    | { type: "list"; videos: Video[]; pending: number }
+    /** `title`: nome da playlist, quando o servidor envia (usado como nome padrão do ZIP). */
+    | { type: "list"; videos: Video[]; pending: number; title?: string }
     | { type: "track"; id: string; video: Video }
     | { type: "done" }
     | { type: "error"; error: string };
 
 export type PlaylistHandlers = {
-    onList: (videos: Video[], pending: number) => void;
+    onList: (videos: Video[], pending: number, title?: string) => void;
     onTrack: (id: string, video: Video) => void;
 };
 
@@ -68,7 +86,7 @@ export async function streamPlaylist(url: string, handlers: PlaylistHandlers, si
         } catch {
             // sem JSON
         }
-        throw new ApiError(data?.error || "Falha ao buscar a playlist.", response.status);
+        throw new ApiError(data?.error || "Falha ao buscar a playlist.", response.status, retryAfterOf(response));
     }
 
     const reader = response.body.getReader();
@@ -86,7 +104,7 @@ export async function streamPlaylist(url: string, handlers: PlaylistHandlers, si
         }
         if (msg.type === "list") {
             gotList = true;
-            handlers.onList(msg.videos, msg.pending);
+            handlers.onList(msg.videos, msg.pending, typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : undefined);
         } else if (msg.type === "track") handlers.onTrack(msg.id, msg.video);
         else if (msg.type === "error") throw new ApiError(msg.error, 200);
     };

@@ -46,7 +46,11 @@ export type TracksAction =
     | { type: "resetTrack"; id: string }
     | { type: "renameArtist"; from: string; to: string; now?: Date }
     | { type: "removeAlias"; key: string }
-    | { type: "markDownloaded"; ids: string[]; now?: Date }
+    /**
+     * `videos`: dados das faixas que não estão mais na lista (ex.: job retomado depois de recarregar a página);
+     * as que estão na lista usam os dados atuais dela.
+     */
+    | { type: "markDownloaded"; ids: string[]; now?: Date; videos?: Pick<Video, "id" | "title" | "author" | "originalId">[] }
     | { type: "unmarkDownloaded"; id: string }
     | { type: "removeFromHistory"; id: string }
     | { type: "clearHistory" }
@@ -352,7 +356,9 @@ export function tracksReducer(state: TracksState, action: TracksAction): TracksS
 
         case "markDownloaded": {
             const ids = new Set(action.ids);
-            const videos = state.videos.filter((v) => ids.has(v.id));
+            const inList = state.videos.filter((v) => ids.has(v.id));
+            const listed = new Set(inList.map((v) => v.id));
+            const videos = [...inList, ...(action.videos ?? []).filter((v) => ids.has(v.id) && !listed.has(v.id))];
             const selected = new Set([...state.selected].filter((id) => !ids.has(id)));
             return { ...state, history: addToHistory(state.history, videos, action.now), selected };
         }

@@ -50,7 +50,7 @@ describe("streamPlaylist", () => {
         await streamPlaylist("https://youtube.com/playlist?list=x", { onList, onTrack });
 
         expect(JSON.parse(fn.mock.calls[0][1].body)).toEqual({ url: "https://youtube.com/playlist?list=x" });
-        expect(onList).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ id: "a" })]), 2);
+        expect(onList).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ id: "a" })]), 2, undefined);
         expect(onTrack.mock.calls.map(([id, v]) => [id, v.title])).toEqual([["a", "A1"], ["b", "B1"]]);
     });
 

@@ -25,11 +25,14 @@ export type Video = {
     unavailable?: boolean;
 };
 
-export type JobStatus = "pending" | "downloading" | "zipping" | "completed" | "error";
+/** "queued": aguardando vaga na fila do servidor (ver queuePosition). Servidores antigos nunca enviam. */
+export type JobStatus = "queued" | "pending" | "downloading" | "zipping" | "completed" | "error";
 
 export type DownloadProgressEvent = {
     jobId: string;
     status: JobStatus;
+    /** Posição na fila (1 = a próxima), enquanto status === "queued". */
+    queuePosition?: number;
     currentIndex?: number;
     totalCount?: number;
     currentVideo?: { id: string; title: string; author: string };

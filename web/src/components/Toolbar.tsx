@@ -55,13 +55,12 @@ export function Toolbar(props: Props) {
                 />
             </label>
 
-            <div className="segmented" role="tablist" aria-label="Visualização">
+            <div className="segmented" role="group" aria-label="Mostrar">
                 {VIEWS.map((v) => (
                     <button
                         key={v.id}
                         type="button"
-                        role="tab"
-                        aria-selected={view === v.id}
+                        aria-pressed={view === v.id}
                         className={view === v.id ? "is-active" : ""}
                         onClick={() => props.onView(v.id)}
                     >
