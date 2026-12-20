@@ -8,19 +8,76 @@
 
     --text: #ececee;
     --text-2: #9a9aa2;
-    --text-3: #5f5f67;
+    /* 5,4:1 sobre --bg e 4,75:1 sobre --surface-2 (WCAG AA ≥ 4,5:1). */
+    --text-3: #85858e;
 
     --accent: #8b97e8;
+    --accent-hover: #9da7ee;
     --accent-ink: #0b0b0c;
     --danger: #e0807a;
+    --warn: #e0b35a;
+    --shadow: rgba(0, 0, 0, 0.5);
 
     --radius: 8px;
     --radius-sm: 6px;
     --ease: 120ms ease;
-    --font: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
     --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
 
     color-scheme: dark;
+}
+
+/* Tema claro: segue o sistema, a menos que o usuário tenha escolhido "escuro" (data-theme). */
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+        --bg: #f7f7f8;
+        --surface: #ffffff;
+        --surface-2: #ffffff;
+        --hover: #ededf0;
+        --border: #e3e3e7;
+        --border-strong: #cfcfd6;
+        --text: #18181b;
+        --text-2: #52525b;
+        --text-3: #6b6b74; /* 4,9:1 sobre --bg */
+        --accent: #4b56c8;
+        --accent-hover: #3f49b3;
+        --accent-ink: #ffffff;
+        --danger: #b3261e;
+        --warn: #8a5a00;
+        --shadow: rgba(24, 24, 27, 0.14);
+        color-scheme: light;
+    }
+}
+
+:root[data-theme="light"] {
+    --bg: #f7f7f8;
+    --surface: #ffffff;
+    --surface-2: #ffffff;
+    --hover: #ededf0;
+    --border: #e3e3e7;
+    --border-strong: #cfcfd6;
+    --text: #18181b;
+    --text-2: #52525b;
+    --text-3: #6b6b74;
+    --accent: #4b56c8;
+    --accent-hover: #3f49b3;
+    --accent-ink: #ffffff;
+    --danger: #b3261e;
+    --warn: #8a5a00;
+    --shadow: rgba(24, 24, 27, 0.14);
+    color-scheme: light;
+}
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
 }
 
 *,
@@ -85,9 +142,16 @@ button:disabled {
 }
 
 .brand {
+    font-size: 14px;
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--text-2);
+}
+
+.topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
 }
 
 .content {
@@ -95,7 +159,7 @@ button:disabled {
     width: 100%;
     max-width: 880px;
     margin: 0 auto;
-    padding: 0 16px 140px;
+    padding: 0 16px calc(140px + env(safe-area-inset-bottom));
 }
 
 /* ---------- Buttons ---------- */
@@ -125,8 +189,14 @@ button:disabled {
 }
 
 .btn-primary:hover:not(:disabled) {
-    background: #9da7ee;
-    border-color: #9da7ee;
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+}
+
+.btn-sm {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 13px;
 }
 
 .btn-ghost {
@@ -160,6 +230,7 @@ button:disabled {
 }
 
 .link {
+    padding: 0;
     color: var(--text-2);
     font-size: 13px;
     text-decoration: none;
@@ -199,7 +270,7 @@ button:disabled {
     margin-bottom: 20px;
 }
 
-.urlbar-intro h1 {
+.urlbar-title {
     font-size: 24px;
     font-weight: 600;
     letter-spacing: -0.02em;
@@ -241,6 +312,58 @@ button:disabled {
 .urlbar-field .btn-primary {
     min-width: 76px;
     justify-content: center;
+}
+
+.urlbar-help {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 12px;
+    margin-top: 10px;
+    color: var(--text-3);
+    font-size: 13px;
+}
+
+.urlbar-help strong {
+    color: var(--text-2);
+    font-weight: 500;
+}
+
+.urlbar-help .link {
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-underline-offset: 3px;
+}
+
+/* ---------- Hint ---------- */
+.hint {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+    padding: 10px 10px 10px 14px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius);
+    color: var(--text-2);
+    font-size: 13px;
+}
+
+.hint p {
+    flex: 1;
+}
+
+.hint strong {
+    color: var(--text);
+    font-weight: 500;
+}
+
+kbd {
+    padding: 0 5px;
+    border: 1px solid var(--border-strong);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    font: 12px/1.5 var(--font);
+    color: var(--text);
 }
 
 /* ---------- Results ---------- */
@@ -352,7 +475,7 @@ button:disabled {
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 12px 32px var(--shadow);
 }
 
 .menu-list button {
@@ -364,7 +487,8 @@ button:disabled {
     font-size: 13px;
 }
 
-.menu-list button:hover:not(:disabled) {
+.menu-list button:hover:not(:disabled),
+.menu-list button:focus-visible {
     background: var(--hover);
 }
 
@@ -417,6 +541,9 @@ button:disabled {
 }
 
 .track {
+    /* Listas longas: o navegador pula layout/pintura das linhas fora da tela. */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -474,6 +601,7 @@ button:disabled {
     padding: 0 2px;
 }
 
+/* Campos editáveis: sublinhado pontilhado indica que dá para clicar e editar. */
 .inline-edit {
     min-width: 0;
     max-width: 100%;
@@ -482,6 +610,12 @@ button:disabled {
     background: transparent;
     border: 1px solid transparent;
     border-radius: 4px;
+    background-image: linear-gradient(to right, var(--border-strong) 50%, transparent 50%);
+    background-size: 4px 1px;
+    background-repeat: repeat-x;
+    background-position: left 6px bottom 1px;
+    background-clip: content-box;
+    cursor: text;
     outline: none;
     text-overflow: ellipsis;
     transition: background var(--ease), border-color var(--ease);
@@ -489,10 +623,12 @@ button:disabled {
 
 .inline-edit:hover {
     border-color: var(--border);
+    background-image: none;
 }
 
 .inline-edit:focus {
     background: var(--bg);
+    background-image: none;
     border-color: var(--border-strong);
     text-overflow: clip;
 }
@@ -504,6 +640,33 @@ button:disabled {
 .track-title {
     font-weight: 500;
     width: 100%;
+}
+
+/* Modo toque (sem edição): os campos são texto; tocar na linha seleciona. */
+.inline-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.inline-text.is-empty {
+    color: var(--text-3);
+}
+
+.track-sub .inline-text.track-artist {
+    flex-shrink: 0;
+    max-width: 55%;
+}
+
+/* O sublinhado acompanha o texto do título, não a linha inteira (onde há suporte). */
+@supports (field-sizing: content) {
+    input.track-title {
+        width: auto;
+        align-self: flex-start;
+        field-sizing: content;
+        min-width: 4ch;
+    }
 }
 
 .track-artist,
@@ -528,6 +691,10 @@ button:disabled {
     font-size: 11px;
     line-height: 16px;
     cursor: help;
+}
+
+.track.is-failed .track-title {
+    color: var(--danger);
 }
 
 .track-flag.is-error {
@@ -583,9 +750,24 @@ button:disabled {
 }
 
 .track:hover .track-status,
+.track:focus-within .track-status,
 .track-status:focus-visible,
 .track-status.is-on {
     opacity: 1;
+}
+
+.track-edit {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--text-2);
+}
+
+.track-edit.is-on {
+    color: var(--accent);
 }
 
 .track-status.is-on {
@@ -608,10 +790,10 @@ button:disabled {
 .dock {
     position: fixed;
     left: 50%;
-    bottom: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom));
     transform: translateX(-50%);
     z-index: 10;
-    width: min(848px, calc(100% - 32px));
+    width: min(848px, calc(100% - 32px - env(safe-area-inset-left) - env(safe-area-inset-right)));
     display: flex;
     align-items: center;
     gap: 12px;
@@ -619,7 +801,7 @@ button:disabled {
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
     border-radius: 12px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 16px 40px var(--shadow);
     animation: rise 160ms ease;
 }
 
@@ -724,6 +906,21 @@ button:disabled {
     overflow: hidden;
 }
 
+/* Na fila: sem percentual, uma faixa que desliza. */
+.progress-track.is-indeterminate .progress-fill {
+    width: 30% !important;
+    animation: slide 1.4s ease-in-out infinite;
+}
+
+@keyframes slide {
+    from {
+        transform: translateX(-100%);
+    }
+    to {
+        transform: translateX(340%);
+    }
+}
+
 .progress-fill {
     height: 100%;
     background: var(--accent);
@@ -738,9 +935,66 @@ button:disabled {
     color: var(--danger);
 }
 
+.is-error .progress-state {
+    color: var(--danger);
+}
+
+/* Concluído com falhas: aviso (não erro). */
+.is-partial {
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border-strong));
+}
+
+.is-partial .progress-state,
+.is-partial .progress-current {
+    color: var(--warn);
+}
+
+.is-partial .progress-fill {
+    background: var(--warn);
+}
+
+/* Disco cheio: problema do servidor, não da playlist. */
+.is-disk {
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border-strong));
+}
+
+.is-disk .progress-state,
+.is-disk .progress-current {
+    color: var(--warn);
+}
+
+.progress-current {
+    font-variant-numeric: tabular-nums;
+}
+
 .progress-foot {
     display: flex;
-    gap: 16px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    min-height: 28px;
+}
+
+.progress-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+}
+
+.link-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.link-toggle.is-on {
+    color: var(--accent);
+}
+
+.log-dropped {
+    color: var(--text-3);
+    font-style: italic;
 }
 
 .log {
@@ -772,7 +1026,7 @@ button:disabled {
     position: fixed;
     inset: 0;
     z-index: 30;
-    background: rgba(0, 0, 0, 0.5);
+    background: rgba(0, 0, 0, 0.45);
     opacity: 0;
     pointer-events: none;
     transition: opacity 180ms ease;
@@ -831,6 +1085,14 @@ button:disabled {
     border-color: var(--border);
 }
 
+.drawer-panel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
 .history-list {
     flex: 1;
     overflow-y: auto;
@@ -856,6 +1118,7 @@ button:disabled {
 }
 
 .history-item:hover .btn-icon,
+.history-item:focus-within .btn-icon,
 .history-item .btn-icon:focus-visible {
     opacity: 1;
 }
@@ -915,7 +1178,7 @@ button:disabled {
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 8px 24px var(--shadow);
     text-align: left;
     animation: fade 160ms ease;
 }
@@ -983,6 +1246,7 @@ button:disabled {
 }
 
 .track:hover .track-reset,
+.track:focus-within .track-reset,
 .track-reset:focus-visible {
     opacity: 1;
 }
@@ -1056,6 +1320,111 @@ button:disabled {
 
     .dock > .btn-primary {
         margin-left: auto;
+    }
+}
+
+/* ---------- Touch (sem hover) ---------- */
+@media (hover: none) {
+    /* Ações que só apareciam com hover ficam sempre visíveis. */
+    .track-status,
+    .track-reset,
+    .history-item .btn-icon {
+        opacity: 1;
+    }
+
+    .track-status,
+    .track-reset {
+        width: 44px;
+        height: 44px;
+    }
+
+    .track {
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    .track:hover {
+        background: transparent;
+    }
+
+    .track.is-selected {
+        background: var(--surface);
+    }
+
+    .inline-edit {
+        background-image: none;
+        border-color: var(--border);
+    }
+}
+
+@media (max-width: 640px) {
+    /* Alvos de toque de pelo menos 44px. */
+    .btn,
+    .btn-icon,
+    .btn-sm,
+    .segmented button,
+    .menu-list button,
+    .toast-close,
+    .toast-action {
+        min-height: 44px;
+    }
+
+    .btn-icon,
+    .toast-close {
+        min-width: 44px;
+    }
+
+    .segmented button {
+        height: auto;
+    }
+
+    .search {
+        height: 44px;
+    }
+
+    .checkbox {
+        width: 22px;
+        height: 22px;
+    }
+
+    .hint {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .hint .btn {
+        align-self: flex-end;
+    }
+
+    .progress-head .btn-sm {
+        margin-left: auto;
+    }
+
+    .btn-theme-label {
+        display: none;
+    }
+
+    .progress-head {
+        flex-wrap: wrap;
+    }
+
+    .progress-current {
+        order: 5;
+        flex-basis: 100%;
+    }
+
+    .progress-num {
+        margin-left: auto;
+    }
+
+    .progress-actions {
+        margin-left: 0;
+        width: 100%;
+    }
+
+    .progress-actions .btn {
+        flex: 1;
+        justify-content: center;
     }
 }
 

@@ -14,6 +14,9 @@ const apiTarget = `http://127.0.0.1:${env.PORT || 3000}`;
 export default defineConfig({
     root,
     plugins: [react()],
+    // Arquivos copiados como estão (favicon, manifest, service worker). Não é "public/" porque esse
+    // nome está no .gitignore (é a saída do build na raiz).
+    publicDir: "static",
     build: {
         outDir: fileURLToPath(new URL("../public", import.meta.url)),
         emptyOutDir: true,
