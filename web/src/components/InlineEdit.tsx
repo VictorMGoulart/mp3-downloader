@@ -5,11 +5,12 @@ type Props = {
     placeholder: string;
     label: string;
     className?: string;
+    autoFocus?: boolean;
     onCommit: (value: string) => void;
 };
 
 /** Texto que vira campo editável ao clicar. Enter confirma, Esc cancela. */
-export function InlineEdit({ value, placeholder, label, className = "", onCommit }: Props) {
+export function InlineEdit({ value, placeholder, label, className = "", autoFocus, onCommit }: Props) {
     const [draft, setDraft] = useState(value);
     const cancelled = useRef(false);
 
@@ -40,6 +41,8 @@ export function InlineEdit({ value, placeholder, label, className = "", onCommit
             value={draft}
             placeholder={placeholder}
             aria-label={label}
+            title={`${label}: clique para editar`}
+            autoFocus={autoFocus}
             spellCheck={false}
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commit}

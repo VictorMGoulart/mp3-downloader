@@ -1,8 +1,8 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { relativeTime } from "./HistoryDrawer";
 import type { EditableField, HistoryEntry, Video } from "../types";
 import { InlineEdit } from "./InlineEdit";
-import { IconCheck, IconUndo } from "./Icons";
+import { IconCheck, IconPencil, IconUndo } from "./Icons";
 
 type Props = {
     video: Video;
@@ -18,6 +18,13 @@ type Props = {
     /** A faixa tem edições salvas (mostra o botão de restaurar). */
     edited?: boolean;
     onReset?: (id: string) => void;
+    /** Falhou no último download. */
+    failed?: boolean;
+    /**
+     * Tela de toque: tocar na linha só seleciona; os campos viram texto e a edição
+     * fica atrás de um botão "Editar" explícito.
+     */
+    touch?: boolean;
 };
 
 const FALLBACK_THUMB =
@@ -34,8 +41,28 @@ export const TrackRow = memo(function TrackRow({
     onToggleDownloaded,
     edited,
     onReset,
+    failed,
+    touch,
 }: Props) {
-    const classes = ["track", selected && "is-selected", downloaded && "is-downloaded"].filter(Boolean).join(" ");
+    const [editingTouch, setEditingTouch] = useState(false);
+    const editable = !touch || editingTouch;
+    const classes = ["track", selected && "is-selected", downloaded && "is-downloaded", failed && "is-failed", editingTouch && "is-editing"]
+        .filter(Boolean)
+        .join(" ");
+
+    const field = (f: EditableField, label: string, className: string, value: string, autoFocus?: boolean) =>
+        editable ? (
+            <InlineEdit
+                className={className}
+                value={value}
+                placeholder={label}
+                label={label}
+                autoFocus={autoFocus}
+                onCommit={(v) => onEdit(video.id, f, v)}
+            />
+        ) : (
+            <span className={`inline-text ${className} ${value ? "" : "is-empty"}`}>{value || label}</span>
+        );
 
     return (
         <li
@@ -73,29 +100,16 @@ export const TrackRow = memo(function TrackRow({
             </a>
 
             <div className="track-meta">
-                <InlineEdit
-                    className="track-title"
-                    value={video.title}
-                    placeholder="Título"
-                    label="Título"
-                    onCommit={(v) => onEdit(video.id, "title", v)}
-                />
+                {field("title", "Título", "track-title", video.title, touch && editingTouch)}
                 <div className="track-sub">
-                    <InlineEdit
-                        className="track-artist"
-                        value={video.author}
-                        placeholder="Artista"
-                        label="Artista"
-                        onCommit={(v) => onEdit(video.id, "author", v)}
-                    />
+                    {field("author", "Artista", "track-artist", video.author)}
                     <span className="dot" aria-hidden>·</span>
-                    <InlineEdit
-                        className="track-album"
-                        value={video.rawAlbum || ""}
-                        placeholder="Álbum"
-                        label="Álbum"
-                        onCommit={(v) => onEdit(video.id, "rawAlbum", v)}
-                    />
+                    {field("rawAlbum", "Álbum", "track-album", video.rawAlbum || "")}
+                    {failed && (
+                        <span className="track-flag is-error" title="Esta faixa falhou no último download e ficou fora do ZIP.">
+                            falhou
+                        </span>
+                    )}
                     {video.metadataSource === "pending" && (
                         <span className="track-flag is-pending" title="Buscando metadados do YouTube Music…">
                             buscando…
@@ -128,6 +142,19 @@ export const TrackRow = memo(function TrackRow({
             </div>
 
             {video.duration && video.duration !== "--:--" && <span className="track-duration">{video.duration}</span>}
+
+            {touch && (
+                <button
+                    type="button"
+                    className={`track-edit ${editingTouch ? "is-on" : ""}`}
+                    disabled={disabled}
+                    aria-label={editingTouch ? `Concluir edição de ${video.title}` : `Editar ${video.title}`}
+                    aria-pressed={editingTouch}
+                    onClick={() => setEditingTouch((e) => !e)}
+                >
+                    {editingTouch ? <IconCheck width={16} height={16} /> : <IconPencil width={16} height={16} />}
+                </button>
+            )}
 
             {edited && onReset && (
                 <button

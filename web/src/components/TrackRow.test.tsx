@@ -109,4 +109,25 @@ describe("TrackRow", () => {
         expect(onToggleDownloaded).toHaveBeenCalledWith("a", false);
         expect(onToggle).not.toHaveBeenCalled();
     });
+
+    it("sinaliza faixa que falhou no último download", () => {
+        setup({ failed: true });
+        expect(screen.getByText("falhou")).toBeInTheDocument();
+    });
+
+    it("no toque: tocar seleciona e a edição fica atrás do botão Editar", async () => {
+        const { user, onToggle, onEdit } = setup({ touch: true });
+        expect(screen.queryByLabelText("Título")).not.toBeInTheDocument();
+        await user.click(screen.getByText("Song"));
+        expect(onToggle).toHaveBeenCalledWith("a", true, false);
+
+        await user.click(screen.getByRole("button", { name: "Editar Song" }));
+        const title = screen.getByLabelText("Título");
+        expect(title).toHaveFocus();
+        await user.clear(title);
+        await user.type(title, "Outra{Enter}");
+        expect(onEdit).toHaveBeenCalledWith("a", "title", "Outra");
+        await user.click(screen.getByRole("button", { name: /Concluir edição/ }));
+        expect(screen.queryByLabelText("Título")).not.toBeInTheDocument();
+    });
 });

@@ -59,8 +59,12 @@ describe("DownloadBar", () => {
         expect(onDownload).not.toHaveBeenCalled();
     });
 
-    it("não envia enquanto ocupado", () => {
-        render(<DownloadBar selectedCount={2} busy onDownload={vi.fn()} />);
-        expect(screen.getByRole("button", { name: /baixar/i })).toBeDisabled();
+    it("usa o título da playlist como nome padrão do ZIP", async () => {
+        const onDownload = vi.fn();
+        const user = userEvent.setup();
+        render(<DownloadBar selectedCount={2} defaultZipName="Minha Playlist" onDownload={onDownload} />);
+        expect(screen.getByLabelText("Nome do arquivo ZIP")).toHaveAttribute("placeholder", "Minha Playlist");
+        await user.click(screen.getByRole("button", { name: /baixar/i }));
+        expect(onDownload).toHaveBeenCalledWith("Minha Playlist");
     });
 });

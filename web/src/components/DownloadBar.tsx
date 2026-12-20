@@ -1,13 +1,14 @@
 import { useState, type FormEvent } from "react";
 import { IconDownload } from "./Icons";
+import { plural, pluralWord } from "../lib/plural";
 
 /** ZIP já gerado no servidor, disponível para baixar de novo sem refazer o download das músicas. */
 export type ReadyZip = { url: string; count: number };
 
 type Props = {
     selectedCount: number;
+    /** Nome sugerido (título da playlist, quando o servidor envia). */
     defaultZipName?: string;
-    busy?: boolean;
     /** Quando definido, o download fica bloqueado e a mensagem aparece no botão. */
     waitingMessage?: string;
     readyZip?: ReadyZip;
@@ -15,12 +16,11 @@ type Props = {
     onDownload: (zipName: string | undefined) => void;
 };
 
-const faixas = (n: number) => `${n} ${n === 1 ? "faixa" : "faixas"}`;
+const faixas = (n: number) => plural(n, "faixa", "faixas");
 
 export function DownloadBar({
     selectedCount,
     defaultZipName = "playlist",
-    busy,
     waitingMessage,
     readyZip,
     onRedownload,
@@ -44,16 +44,18 @@ export function DownloadBar({
         );
     }
 
-    const blocked = busy || Boolean(waitingMessage);
+    const blocked = Boolean(waitingMessage);
     const submit = (e: FormEvent) => {
         e.preventDefault();
-        if (!blocked) onDownload(zipName.trim() || undefined);
+        // Campo vazio: usa o nome sugerido (título da playlist), se houver um além do genérico.
+        const name = zipName.trim() || (defaultZipName !== "playlist" ? defaultZipName : "");
+        if (!blocked) onDownload(name || undefined);
     };
 
     return (
         <form className="dock" onSubmit={submit} aria-label="Download">
             <span className="dock-count">
-                <strong>{selectedCount}</strong> {selectedCount === 1 ? "selecionada" : "selecionadas"}
+                <strong>{selectedCount.toLocaleString("pt-BR")}</strong> {pluralWord(selectedCount, { one: "selecionada", other: "selecionadas" })}
             </span>
             <label className="dock-zip">
                 <input
