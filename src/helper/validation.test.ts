@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { ValidationError, cleanText, parseDownloadRequest, parseYoutubeUrl, safeFilename } from "./validation";
+import {
+    ValidationError,
+    cleanText,
+    parseDownloadRequest,
+    parseDurationText,
+    parseYoutubeUrl,
+    safeFilename,
+    truncateUtf8,
+} from "./validation";
 
 describe("parseYoutubeUrl", () => {
     it.each([
@@ -86,5 +94,45 @@ describe("parseDownloadRequest", () => {
         [{ videos: Array.from({ length: 3 }, () => ({ id })) }, /Máximo de 2/],
     ])("rejeita %j", (body, msg) => {
         expect(() => parseDownloadRequest(body, 2)).toThrow(msg);
+    });
+});
+
+describe("truncateUtf8", () => {
+    it("corta em bytes sem partir caracteres", () => {
+        expect(truncateUtf8("abc", 10)).toBe("abc");
+        expect(truncateUtf8("日本語", 7)).toBe("日本"); // 3 bytes cada
+        expect(truncateUtf8("a😀b", 4)).toBe("a"); // emoji = 4 bytes (par substituto)
+        expect(truncateUtf8("a😀b", 5)).toBe("a😀");
+    });
+});
+
+describe("safeFilename em bytes", () => {
+    it("limita nomes multibyte a 180 bytes", () => {
+        const name = safeFilename("音".repeat(150), "f");
+        expect(Buffer.byteLength(name)).toBeLessThanOrEqual(180);
+        expect(name).toBe("音".repeat(60));
+        expect(name.includes("\uFFFD")).toBe(false);
+    });
+
+    it("não termina em ponto/espaço depois do corte", () => {
+        const name = safeFilename("a".repeat(179) + " b", "f", 300);
+        expect(name).toBe("a".repeat(179));
+    });
+});
+
+describe("parseDurationText", () => {
+    it("converte m:ss e h:mm:ss", () => {
+        expect(parseDurationText("3:45")).toBe(225);
+        expect(parseDurationText("1:02:03")).toBe(3723);
+        expect(parseDurationText(90)).toBe(90);
+    });
+    it("ignora desconhecido", () => {
+        expect(parseDurationText("--:--")).toBeUndefined();
+        expect(parseDurationText("abc")).toBeUndefined();
+        expect(parseDurationText(undefined)).toBeUndefined();
+    });
+    it("vai para o item do download", () => {
+        const { items } = parseDownloadRequest({ videos: [{ id: "dQw4w9WgXcQ", title: "T", author: "A", duration: "25:00" }] });
+        expect(items[0].durationSeconds).toBe(1500);
     });
 });

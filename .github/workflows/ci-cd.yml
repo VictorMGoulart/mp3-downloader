@@ -26,8 +26,8 @@ jobs:
     name: Tipos, testes e build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
           cache: npm
@@ -53,8 +53,34 @@ jobs:
       AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
       EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
       AWS_REGION: ${{ vars.AWS_REGION || 'sa-east-1' }}
-      TARGET_SHA: ${{ inputs.ref || github.sha }}
+      # Texto livre de quem disparou a execução manual: nunca vai direto para um comando.
+      INPUT_REF: ${{ inputs.ref }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Resolve o commit pedido para um SHA completo e só aceita commits que já estão na main.
+      # Sem isso, um "ref" como "x; curl ... | sh" viraria comando como root na VM (via SSM).
+      - name: Resolver commit
+        id: target
+        run: |
+          set -euo pipefail
+          REF="${INPUT_REF:-$GITHUB_SHA}"
+          SHA="$(git rev-parse --verify --quiet --end-of-options "${REF}^{commit}" \
+            || git rev-parse --verify --quiet --end-of-options "origin/${REF}^{commit}" || true)"
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Commit não encontrado ou inválido."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::$SHA não pertence à main; só commits da main podem ir para produção."
+            exit 1
+          fi
+          echo "Publicando $SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
       - name: Conferir configuração
         id: cfg
         run: |
@@ -89,9 +115,12 @@ jobs:
 
       - name: Publicar via SSM
         if: steps.cfg.outputs.ready == 'true'
+        env:
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
         run: |
           set -euo pipefail
-          CMD="git -C /opt/apps/mp3/repo fetch --quiet origin && git -C /opt/apps/mp3/repo checkout --quiet --force $TARGET_SHA && bash /opt/apps/mp3/repo/deploy/deploy.sh $TARGET_SHA"
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::SHA inválido"; exit 1; }
+          CMD="git -C /opt/apps/mp3/repo fetch --quiet origin && git -C /opt/apps/mp3/repo checkout --quiet --force $TARGET_SHA -- && bash /opt/apps/mp3/repo/deploy/deploy.sh $TARGET_SHA"
           ID="$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$EC2_INSTANCE_ID" --document-name AWS-RunShellScript \
             --comment "deploy ${TARGET_SHA:0:7}" --timeout-seconds 1200 \
             --parameters "$(jq -nc --arg c "$CMD" '{commands: [$c], executionTimeout: ["1200"]}')" \

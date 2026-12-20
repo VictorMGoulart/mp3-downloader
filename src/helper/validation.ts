@@ -54,18 +54,58 @@ export function cleanText(value: unknown, max = 200): string {
         .slice(0, max);
 }
 
-/** Nome seguro para arquivo (sem separadores, reservados do Windows ou pontos iniciais). */
-export function safeFilename(value: string, fallback: string, max = 150): string {
-    const cleaned = cleanText(value, max * 2)
-        .replace(/[<>:"/\\|?*]+/g, "")
-        .replace(/^[.\s]+|[.\s]+$/g, "")
-        .slice(0, max)
+/** Corta o texto em até `maxBytes` bytes de UTF-8 sem partir caracteres multibyte (nem pares substitutos). */
+export function truncateUtf8(value: string, maxBytes: number): string {
+    if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+    let out = "";
+    let bytes = 0;
+    for (const ch of value) {
+        const size = Buffer.byteLength(ch, "utf8");
+        if (bytes + size > maxBytes) break;
+        out += ch;
+        bytes += size;
+    }
+    return out;
+}
+
+/**
+ * Nome seguro para arquivo (sem separadores, reservados do Windows ou pontos iniciais).
+ * Limitado também em bytes: sistemas de arquivos aceitam 255 bytes por nome, e o yt-dlp ainda
+ * acrescenta sufixos (".temp.mp3", " (2)", ".webp"). 150 caracteres de japonês dariam ~450 bytes.
+ */
+export function safeFilename(value: string, fallback: string, max = 150, maxBytes = 180): string {
+    const cleaned = truncateUtf8(
+        cleanText(value, max * 2)
+            .replace(/[<>:"/\\|?*]+/g, "")
+            .replace(/^[.\s]+|[.\s]+$/g, "")
+            .slice(0, max),
+        maxBytes
+    )
+        .replace(/[.\s]+$/g, "")
         .trim();
     if (!cleaned || /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(cleaned)) return fallback;
     return cleaned;
 }
 
-export type DownloadItem = { id: string; url: string; title: string; author: string; album?: string };
+/** "3:45" / "1:02:03" → segundos. Formato inválido ou "--:--" → undefined. */
+export function parseDurationText(value: unknown): number | undefined {
+    if (typeof value === "number") return Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+    if (typeof value !== "string" || !/^\d{1,3}(:\d{1,2}){1,2}$/.test(value.trim())) return undefined;
+    return value
+        .trim()
+        .split(":")
+        .reduce((acc, part) => acc * 60 + Number(part), 0);
+}
+
+export type DownloadItem = {
+    id: string;
+    url: string;
+    title: string;
+    author: string;
+    album?: string;
+    /** Duração informada pelo cliente (vem da listagem). Só serve para recusar cedo; o yt-dlp confere de novo. */
+    durationSeconds?: number;
+};
 
 /**
  * Valida a lista de faixas do /api/download.
@@ -97,6 +137,7 @@ export function parseDownloadRequest(
             title: cleanText(v.title) || "Unknown Title",
             author: cleanText(v.author) || "Unknown Artist",
             album: cleanText(v.rawAlbum ?? v.album) || undefined,
+            durationSeconds: parseDurationText(v.duration),
         });
     }
 

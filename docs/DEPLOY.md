@@ -44,14 +44,15 @@ docker network inspect apps-net >/dev/null && echo "apps-net ok"
 ```bash
 cd /opt/apps/mp3/repo
 docker compose -f deploy/compose.yml up -d --build      # 5 a 10 min na primeira vez
-docker compose -f deploy/compose.yml ps                 # mp3-app (healthy)
+docker compose -f deploy/compose.yml ps                 # mp3-app (healthy) e mp3-bgutil
 curl -s http://127.0.0.1:3001/api/status; echo
-# O YouTube aceita o IP da AWS? Precisa imprimir o título, não "Sign in to confirm you're not a bot".
-docker exec mp3-app yt-dlp --simulate --print title -- "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+# O YouTube aceita a saída configurada (proxy do .env, ou o IP da AWS sem proxy)?
+# Precisa imprimir "[smoke] OK", não "bloqueio: ...".
+docker exec mp3-app node dist/smoke.js
 free -m && df -h /
 ```
 
-Se aparecer o erro de bot, configure cookies ou proxy no `/opt/apps/mp3/.env` (seção "Fazendo o yt-dlp funcionar no servidor" abaixo) e rode `docker compose -f deploy/compose.yml up -d --force-recreate`.
+Se aparecer o erro de bot, configure proxy (seção [Proxy](#proxy)) ou cookies no `/opt/apps/mp3/.env` e rode `docker compose -f deploy/compose.yml up -d --force-recreate`.
 
 Para abrir o app no seu PC antes do domínio, pelo túnel do Session Manager:
 
@@ -86,6 +87,7 @@ O provedor OIDC do GitHub já existe na conta (criado para o BTC).
 3. **Política em linha** `deploy-apps-server`: a mesma da role do BTC (`ssm:SendCommand` só para a instância e o documento `AWS-RunShellScript`, mais `ssm:GetCommandInvocation`).
 4. **GitHub → Settings → Environments → `production`** (criado na primeira execução da esteira):
    - Deployment branches: só `main`
+   - **Required reviewers**: marque você mesmo. Assim nenhum deploy roda sem aprovação manual, mesmo que um token do GitHub vaze ou um workflow seja alterado. Sem custo em repositório público.
    - Variables: `AWS_ROLE_ARN` (`arn:aws:iam::<conta>:role/github-deploy-mp3-downloader`), `EC2_INSTANCE_ID` (o mesmo do BTC), `AWS_REGION` = `sa-east-1`
 5. Primeiro deploy: **Actions → CI/CD → Run workflow**. Depois, todo push na `main` publica sozinho.
 
@@ -107,29 +109,133 @@ Em PaaS, aponte para o `Dockerfile` do repositório e configure as variáveis no
 
 Em casa o yt-dlp funciona, mas em servidor de nuvem o YouTube costuma bloquear com *"Sign in to confirm you're not a bot"*. Em ordem de esforço:
 
-1. **Mantenha o yt-dlp atualizado.** `YTDLP_AUTO_UPDATE=true` (padrão) atualiza a cada start do container. Reinicie o serviço quando parar de funcionar.
-2. **Runtime JS.** As versões atuais do yt-dlp precisam de um runtime JS para o YouTube. A imagem já instala o **deno**.
+1. **Mantenha o yt-dlp atualizado.** A imagem traz a versão fixada em `requirements.txt` (o Dependabot abre PR semanal quando sai outra). Com `YTDLP_AUTO_UPDATE=true`, o container instala uma versão mais nova em `/data/ytdlp` em segundo plano, no máximo uma vez a cada 24 h, sem reiniciar (a raiz do container é somente leitura). Log da última tentativa: `/opt/apps/mp3/data/ytdlp/last-update.log`.
+2. **Runtime JS.** As versões atuais do yt-dlp precisam de um runtime JS para o YouTube. A imagem já traz o **deno** (versão fixada por digest).
 3. **Cookies.** Exporte os cookies de uma conta **descartável** logada no YouTube (extensão "Get cookies.txt LOCALLY", formato Netscape) e configure **uma** das opções:
    - `COOKIES_BASE64`: `base64 -w0 cookies.txt` (Linux) ou `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cookies.txt"))` (PowerShell). É a opção mais prática em PaaS.
    - `COOKIES_PATH`: monte o arquivo como volume (veja o `docker-compose.yml`).
    - `COOKIES_TXT`: conteúdo bruto, aceitando `\n` literal.
 
    Os cookies expiram; quando voltar o erro de bot, exporte de novo.
-4. **Proxy.** IPs de datacenter (AWS, GCP, Azure) são os mais bloqueados. Um proxy **residencial** resolve na maioria dos casos: `YTDLP_PROXY=http://user:pass@host:port`.
-   - Use **sessão fixa (sticky)**, de 10 minutos ou mais. O link do áudio que o YouTube entrega vale só para o IP que o pediu; se o proxy trocar de IP a cada requisição, os downloads falham com 403.
-   - Use proxy **HTTP/HTTPS**. Ele também é usado na consulta ao YouTube Music (troca de faixas indisponíveis), que não aceita SOCKS.
-   - O tráfego é cobrado por GB: cada faixa usa cerca de 1 a 2 MB de consulta e 4 a 8 MB de áudio.
-   - Teste antes de colocar no `.env`: `docker exec mp3-app yt-dlp --proxy "http://..." --simulate --print title -- "https://www.youtube.com/watch?v=dQw4w9WgXcQ"`.
-5. **PO token.** Para casos persistentes, veja o [guia de PO Token do yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) e use `YTDLP_PO_TOKEN=mweb.gvs+TOKEN` (com `YTDLP_PLAYER_CLIENT=default,mweb`).
+4. **PO token.** O `deploy/compose.yml` sobe o serviço `bgutil` (gera PO tokens automaticamente) e a imagem já traz o plugin; nada a configurar. Fora do compose, defina `YTDLP_POT_PROVIDER_URL` ou, em último caso, um token manual em `YTDLP_PO_TOKEN` ([guia do yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide)).
+5. **Proxy.** IPs de datacenter (AWS, GCP, Azure) são os mais bloqueados. Veja a seção [Proxy](#proxy) abaixo.
 6. **Reduza o volume.** `YTDLP_TOPIC_LOOKUP=false` elimina uma busca por faixa ao listar; `YTDLP_SLEEP_BETWEEN_MS=2000` espaça os downloads; `YTDLP_EXTRA_ARGS=--sleep-requests 1` espaça as requisições.
 
-O `GET /api/status` mostra a versão do yt-dlp e se há cookies configurados. O frontend exibe uma mensagem clara quando o YouTube bloqueia.
+Fora de produção, o `GET /api/status` mostra a versão do yt-dlp e se há cookies configurados (em produção esses campos são omitidos; use `docker exec mp3-app yt-dlp --version`). O estado dos proxies aparece sempre (em produção, só contagens). O frontend exibe uma mensagem clara quando o YouTube bloqueia.
+
+## Proxy
+
+Com o IP da AWS o YouTube responde *"Sign in to confirm you're not a bot"* em boa parte das requisições. A solução é sair por um IP "de gente": proxy **ISP/estático** ou **residencial**. Proxies de datacenter (os baratos, "ilimitados") têm o mesmo problema da AWS.
+
+### Qual escolher
+
+| Opção | Custo típico | Quando usar |
+| --- | --- | --- |
+| **ISP / IP estático** (recomendado) | ~US$ 1–3 por IP/mês, tráfego geralmente incluso | Pouco uso (você e amigos). 2–3 IPs dão rodízio e redundância. |
+| **Residencial por GB** com sessão sticky | ~US$ 4–8 por GB · ~6 MB por faixa (≈ US$ 0,03–0,05/faixa) | Uso irregular, ou quando os IPs estáticos começarem a ser bloqueados. |
+| **Sua conexão de casa** via Tailscale | Grátis | Teste/uso pessoal. Depende do PC de casa ligado e do upload da sua internet. |
+
+Conta aproximada por faixa: ~1 MB de extração (páginas, player, metadados) + 3–6 MB de áudio. O app baixa só o formato de áudio (`-f bestaudio…`, opus 251 / m4a 140), nunca vídeo, e guarda o código do player em `YTDLP_CACHE_DIR` para não baixá-lo a cada faixa.
+
+### Configuração
+
+```env
+# Vários proxies fixos (ISP) — viram um pool com rodízio
+YTDLP_PROXIES=http://user:senha@ip1:porta,http://user:senha@ip2:porta
+# ou um por linha num arquivo (# comenta)
+YTDLP_PROXIES_FILE=/run/secrets/proxies.txt
+
+# Residencial com sessão sticky: {session} é trocado por um ID aleatório; cada ID = um IP fixo.
+# O formato do usuário varia por provedor; procure por "sticky session" na documentação dele.
+YTDLP_PROXY_SESSION_TEMPLATE=http://customer-USER-session-{session}-sesstime-30:SENHA@gate.exemplo.com:7777
+```
+
+`YTDLP_PROXY` (um proxy só) continua funcionando. Use **HTTP/HTTPS**: a consulta ao YouTube Music (`YTMUSIC_FALLBACK`) não aceita SOCKS, e o app recusa iniciar com SOCKS e o fallback ligado.
+
+**Por que sticky:** o link do áudio (googlevideo) que o YouTube entrega vale só para o IP que fez a extração. O app usa o mesmo proxy/sessão do começo ao fim de cada tentativa e só troca de IP **entre** tentativas e entre faixas. Proxy "rotativo a cada requisição" causa 403.
+
+**Credenciais:** o endereço do proxy (e um `YTDLP_PO_TOKEN` manual) vai para um arquivo de config do yt-dlp com permissão 0600 numa pasta privada (`--config-locations`), nunca na linha de comando (visível no `ps`), e aparece mascarado (`http://***:***@host`) em logs e no `/api/status`.
+
+### Como o pool se comporta
+
+- Cada tentativa pega o proxy menos usado recentemente. Falhas de bloqueio, 403, 429 ou do proxy contam contra ele; após `PROXY_FAILS_TO_OPEN` (3) seguidas — ou um 429 — ele sai de uso por `PROXY_COOLDOWN_MIN` (5) minutos, dobrando a cada reincidência até 60. Depois volta em teste: uma tentativa ok o reabilita.
+- Com template de sessão, um bloqueio troca o ID de sessão (= novo IP) na hora.
+- Se todos estiverem de molho, o app usa o que volta primeiro (nunca sai direto pelo IP da AWS).
+- `YTDLP_PROXY_HEALTHCHECK` (padrão: ligado quando há proxy) testa cada proxy HTTP(S) a cada 2 min em `https://www.youtube.com/generate_204`.
+- Erros da playlist ou de um lote de metadados barrados por bloqueio/proxy são repetidos uma vez por outro proxy.
+
+### O que cada erro significa (e o que o app faz)
+
+| Erro do yt-dlp | Tipo | Ação |
+| --- | --- | --- |
+| `Sign in to confirm you're not a bot`, `LOGIN_REQUIRED` | bloqueio | Troca de proxy (até `PROXY_MAX_SWAPS` por faixa, sem gastar tentativa). |
+| `HTTP Error 429`, `This content isn't available, try again later` | limite | Proxy de molho; espera 5–15 s e troca. |
+| `HTTP Error 403`, `unable to download video data` | 403 | Repete uma vez no mesmo proxy (extração nova); depois troca. |
+| `Unable to connect to proxy`, `407`, `Tunnel connection failed`, `Connection refused` | proxy | Marca o proxy como ruim e troca — o vídeo não é culpado. Confira host/porta/senha. |
+| `n challenge`, `Signature extraction failed`, `No supported JavaScript runtime`, `Requested format is not available` | extrator | Uma tentativa com o cliente padrão. Persistindo: **atualize o yt-dlp** (reinicie o container). |
+| `PO Token`, `bgutil` | PO token | Uma tentativa com `player_client=android_vr`. Verifique se o `mp3-bgutil` está no ar. |
+| `timed out`, `Connection reset`, `IncompleteRead`, `HTTP Error 5xx` | rede | Repete no mesmo proxy com espera de 2/4/8 s. |
+| `Sign in to confirm your age` | idade | Desiste (exige conta logada). |
+| `Private video`, `Video unavailable`, bloqueio por país | indisponível | Procura a versão equivalente no YouTube Music. |
+
+### Testando
+
+```bash
+# Extrai um vídeo com a configuração real do app (proxy do pool, PO token, cookies)
+docker exec mp3-app node dist/smoke.js
+```
+
+Com `DEPLOY_SMOKE_TEST=true` no `.env`, o `deploy/deploy.sh` roda esse teste depois do health check e volta à versão anterior se ele falhar.
+
+### Grátis: sua conexão de casa como proxy (Tailscale)
+
+1. Instale o [Tailscale](https://tailscale.com) no PC de casa (ou num Raspberry Pi) e na VM, na mesma conta.
+2. No PC de casa, rode um proxy HTTP ouvindo **só** no IP do Tailscale (`100.x.y.z`), ex.: `tinyproxy` com `Listen 100.x.y.z` e `Allow 100.64.0.0/10`.
+3. Na VM: `YTDLP_PROXY=http://100.x.y.z:8888`. O container sai pela VM, que alcança o Tailscale.
+
+Limitações: depende do PC ligado e do upload da sua internet; todo download sai do seu IP de casa (se ele for bloqueado, afeta seu uso pessoal do YouTube).
+
+### Expectativa realista
+
+Com proxy ISP/residencial bom + bgutil + yt-dlp atualizado, espere **~95–99%** das faixas baixando de primeira ou após uma troca de proxy. As falhas restantes costumam ser vídeos com restrição de idade, bloqueados por região ou uma mudança recente do YouTube ainda não corrigida no yt-dlp (que costuma sair em horas ou dias).
 
 ## Site público: limites
 
-Os padrões em produção já limitam abuso: `RATE_LIMIT_MAX=20` requisições por IP a cada 15 min, `MAX_CONCURRENT_JOBS=2`. Não há limite de músicas por download nem de faixas por playlist; se precisar, defina `MAX_TRACKS_PER_JOB` e `MAX_PLAYLIST_ITEMS` (0 = sem limite). Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
+Os padrões em produção já limitam abuso:
+
+| Variável | Produção | O que faz |
+| --- | --- | --- |
+| `RATE_LIMIT_MAX` | 20 / 15 min | Buscas e downloads por IP (IPv6 agrupado por /64) |
+| `DAILY_TRACK_QUOTA_PER_IP` | 300 | Faixas por IP a cada 24 h (protege o saldo do proxy) |
+| `MAX_VIDEO_DURATION_SECONDS` | 1200 | Recusa faixas acima de 20 min (mixes de horas) |
+| `MAX_TRACKS_PER_JOB` / `MAX_PLAYLIST_ITEMS` | 200 / 500 (no `.env` de produção) | Tamanho de um download / de uma playlist |
+| `ABANDONED_JOB_MINUTES` | 10 | Cancela o download se a aba foi fechada |
+| `MAX_SSE_CLIENTS_PER_JOB` / `_PER_IP` | 3 / 10 | Conexões de progresso abertas |
+| `TURNSTILE_SECRET_KEY` | vazio | Anti-robô da Cloudflare (opcional, ver abaixo) |
+| `MAX_QUEUED_JOBS` | 10 | Downloads além de `MAX_CONCURRENT_JOBS` esperam numa fila; com ela cheia, 503 com `Retry-After` |
+
+Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
+
+Métricas agregadas ficam em `GET /metrics` (formato Prometheus) e cada etapa gera uma linha de log JSON.
 
 Atrás de proxy reverso (padrão em PaaS), `TRUST_PROXY=true` (padrão em produção) garante que o rate limit use o IP real do visitante.
+
+O servidor também envia CSP, `Permissions-Policy`, COOP e HSTS; erros internos voltam só com uma mensagem genérica e um `requestId` (o detalhe fica no `docker logs`), e usuário/senha do proxy são mascarados em logs e mensagens.
+
+## Hardening manual (AWS/Cloudflare)
+
+Passos que dependem de acesso à conta e **não** são feitos pela esteira. Faça uma vez, na ordem que preferir:
+
+1. **IMDSv2 obrigatório, hop limit 1** (EC2 → instância → Ações → Configurações da instância → Modificar opções de metadados): `HttpTokens=required`, `HttpPutResponseHopLimit=1`. Com hop limit 1, um container não alcança as credenciais da role da VM.
+   `aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 1`
+2. **Bloquear o metadata para containers** (defesa extra), na VM:
+   `iptables -I DOCKER-USER -d 169.254.169.254 -j DROP` e torne persistente (`iptables-persistent` / `netfilter-persistent save`). Confira antes se nenhum container (ex.: cloudflared, BTC) usa o metadata.
+3. **`hidepid=2` no /proc** do host: `mount -o remount,hidepid=2 /proc` e, no `/etc/fstab`, `proc /proc proc defaults,hidepid=2 0 0`. Evita que um usuário/processo veja a linha de comando (com a URL do proxy) dos outros.
+4. **Rede Docker separada** para o mp3: crie `docker network create mp3-net`, conecte o cloudflared a ela (`docker network connect mp3-net <cloudflared>`) e troque `apps-net` por `mp3-net` no `deploy/compose.yml`. Assim o app não fala com o BTC. Não foi feito automaticamente porque o cloudflared pertence ao projeto do BTC: mudar a rede dele por aqui poderia derrubar o outro site.
+5. **Cloudflare WAF → Rate limiting rule** para o subdomínio: por exemplo, `POST /api/download` e `/api/playlist` com mais de 30 req/min por IP → Block 10 min. Barra o abuso antes de chegar à VM (o plano grátis tem 1 regra).
+6. **Turnstile**: Cloudflare → Turnstile → Add site (modo *Managed*, domínio do subdomínio). Guarde `TURNSTILE_SITE_KEY` e `TURNSTILE_SECRET_KEY` no `.env` **só depois** que o front exibir o widget (enquanto não exibir, todo download seria recusado).
+7. **Teto de gastos no provedor de proxy**: configure limite mensal de GB/valor e alerta por e-mail. A cota diária por IP limita cada visitante, mas não o total.
+8. **Relação de confiança OIDC**: confira em IAM → Roles → `github-deploy-mp3-downloader` → Trust relationships que a condição é `StringEquals` em `token.actions.githubusercontent.com:sub` = `repo:VictorMGoulart/mp3-downloader:environment:production` (sem `*`) e `aud` = `sts.amazonaws.com`.
 
 ## Aviso
 
