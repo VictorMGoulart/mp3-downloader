@@ -28,6 +28,24 @@ describe("classifyYtDlpFailure", () => {
         expect(classifyYtDlpFailure("ERROR: Sign in to confirm you're not a bot", 1).retryable).toBe(false);
     });
 
+    it("bloqueio, 429 e proxy pedem troca de proxy", () => {
+        for (const [stderr, kind] of [
+            ["ERROR: Sign in to confirm you're not a bot", "bot"],
+            ["ERROR: HTTP Error 429: Too Many Requests", "ratelimited"],
+            ["ERROR: Unable to connect to proxy", "proxy"],
+        ]) {
+            const err = classifyYtDlpFailure(stderr, 1);
+            expect(err.kind).toBe(kind);
+            expect(err.swapProxy).toBe(true);
+            expect(err.retryable).toBe(false);
+        }
+    });
+
+    it("idade é definitivo e não procura substituto", () => {
+        const err = classifyYtDlpFailure("ERROR: [youtube] x: Sign in to confirm your age", 1);
+        expect(err).toMatchObject({ kind: "age", retryable: false, unavailable: false });
+    });
+
     it("usa a última linha de ERROR na mensagem", () => {
         const err = classifyYtDlpFailure("WARNING: x\nERROR: primeiro\nERROR: segundo\n", 1);
         expect(err.message).toBe("yt-dlp saiu com código 1: ERROR: segundo");

@@ -9,7 +9,9 @@ import { zipFolder } from "./helper/zipper";
 import { removeQuietly } from "./helper/fsRetry";
 import { clientIp, createRateLimiter } from "./helper/rateLimit";
 import { DownloadItem, ValidationError, parseDownloadRequest, parseYoutubeUrl, safeFilename } from "./helper/validation";
-import { getCookiesFile, getYtDlpVersion } from "./helper/ytdlp";
+import { type YtDlpErrorKind, getCookiesFile, getYtDlpVersion } from "./helper/ytdlp";
+import { proxyPool } from "./helper/proxyPool";
+import { nextRetryStep } from "./helper/retryPolicy";
 import { DownloadProgressEvent } from "./type/video.type";
 
 const app = express();
@@ -172,7 +174,11 @@ function uniqueFilename(base: string, used: Set<string>): string {
     return name;
 }
 
-/** Baixa uma faixa, repetindo em falhas passageiras. Retorna false se ela teve de ser pulada. */
+/**
+ * Baixa uma faixa, repetindo em falhas passageiras. Retorna false se ela teve de ser pulada.
+ * Cada tentativa usa um proxy do pool do começo ao fim; bloqueio/429/proxy fora do ar trocam de
+ * proxy entre tentativas (contam em PROXY_MAX_SWAPS, não como tentativa). Veja retryPolicy.ts.
+ */
 async function downloadWithRetries(
     job: JobData,
     item: DownloadItem,
@@ -180,6 +186,12 @@ async function downloadWithRetries(
     onProgress: (percent: number) => void
 ): Promise<boolean> {
     const maxAttempts = 1 + config.ytdlp.downloadRetries;
+    const pool = proxyPool();
+    let lease = pool.acquire("download");
+    let playerClient: string | undefined;
+    let swaps = 0;
+    let forbiddenRetried = false;
+    const clientRetried = new Set<YtDlpErrorKind>();
     let url = item.url;
     const tried = [item.id];
     let lookups = 0;
@@ -188,12 +200,13 @@ async function downloadWithRetries(
             await downloadMP3(url, filename, job.tempFolder, item.author, item.title, item.album, {
                 onProgress,
                 signal: job.abort.signal,
+                lease,
+                playerClient,
             });
             return true;
         } catch (err) {
             if (job.abort.signal.aborted) return false;
             const message = (err as Error).message;
-            const retryable = err instanceof DownloadError && err.retryable;
             removePartialFiles(job.tempFolder, filename);
 
             // Indisponível: tenta o vídeo equivalente que o YouTube Music toca no lugar (as tags editadas continuam).
@@ -215,19 +228,48 @@ async function downloadWithRetries(
                 }
             }
 
-            if (retryable && attempt < maxAttempts) {
-                console.warn(`[download] ${item.id}: tentativa ${attempt} falhou (${message}). Tentando de novo...`);
-                onProgress(0);
-                job.message = `Falha temporária em "${item.title}". Tentando de novo (${attempt + 1}/${maxAttempts})...`;
+            const failure =
+                err instanceof DownloadError ? { kind: err.kind, retryable: err.retryable } : { kind: "unknown" as const, retryable: false };
+            const step = nextRetryStep(failure, {
+                attempt,
+                maxAttempts,
+                swaps,
+                maxSwaps: config.proxy.maxSwaps,
+                canSwap: pool.canSwap(lease),
+                forbiddenRetried,
+                clientRetried,
+            });
+            const via = lease ? ` via ${lease.id}` : "";
+            if (step.action === "fail") {
+                console.error(`[download] ${item.id}: ${message} (${failure.kind}${via})`);
+                job.message = `Falha em "${item.title}": ${message}. Pulando...`;
                 broadcastJob(job);
-                await sleep(2000 * attempt);
-                if (job.abort.signal.aborted) return false;
-                continue;
+                return false;
             }
-            console.error(`[download] ${item.id}: ${message}`);
-            job.message = `Falha em "${item.title}": ${message}. Pulando...`;
+
+            onProgress(0);
+            if (step.action === "swap") {
+                swaps++;
+                const previous = lease;
+                lease = pool.acquire("download", previous ? [previous.id] : []);
+                attempt--; // troca de proxy não conta como tentativa
+                console.warn(`[download] ${item.id}: ${failure.kind}${via}; trocando para ${lease?.id} (${swaps}/${config.proxy.maxSwaps})`);
+                job.message = `"${item.title}": bloqueio no servidor, tentando por outra conexão...`;
+            } else if (step.action === "client") {
+                clientRetried.add(failure.kind);
+                playerClient = step.playerClient;
+                attempt--;
+                if (failure.kind === "extractor") console.warn(`[download] ${item.id}: falha do extrator (${message}) — atualize o yt-dlp`);
+                else console.warn(`[download] ${item.id}: ${failure.kind}; tentando com player_client=${step.playerClient}`);
+                job.message = `Falha temporária em "${item.title}". Tentando de outro jeito...`;
+            } else {
+                if (failure.kind === "forbidden") forbiddenRetried = true;
+                console.warn(`[download] ${item.id}: tentativa ${attempt} falhou (${message}${via}). Tentando de novo...`);
+                job.message = `Falha temporária em "${item.title}". Tentando de novo (${attempt + 1}/${maxAttempts})...`;
+            }
             broadcastJob(job);
-            return false;
+            if (step.delayMs) await sleep(step.delayMs);
+            if (job.abort.signal.aborted) return false;
         }
     }
     return false;
@@ -477,6 +519,8 @@ app.get("/api/status", async (_req: Request, res: Response) => {
         status: ytdlpVersion ? "ok" : "degraded",
         ytdlpVersion,
         cookiesConfigured: getCookiesFile() !== null,
+        // Produção (site público): só contagens; em desenvolvimento, por proxy (URLs sempre mascaradas).
+        proxies: proxyPool().enabled ? proxyPool().stats(!config.isProd) : null,
         activeJobs: activeJobs(),
         uptime: Math.round(process.uptime()),
     });
@@ -499,11 +543,17 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 fs.mkdirSync(config.storage.dataDir, { recursive: true });
 sweepOrphans(0);
 getCookiesFile();
+proxyPool().startHealthChecks();
 
 const server = app.listen(config.server.port, config.server.host, async () => {
     const version = await getYtDlpVersion();
     console.log(`Servidor em http://localhost:${config.server.port} (${config.env})`);
     console.log(`yt-dlp: ${version ?? "NÃO ENCONTRADO — defina YTDLP_PATH"} · cookies: ${getCookiesFile() ? "sim" : "não"}`);
+    const pool = proxyPool();
+    console.log(
+        `proxies: ${pool.enabled ? `${pool.size} (checagem ${config.proxy.healthcheck ? "ligada" : "desligada"})` : "nenhum — saída direta"}` +
+            ` · PO token: ${config.ytdlp.potProviderUrl ? "bgutil" : config.ytdlp.poToken ? "manual" : "não"}`
+    );
     if (!fs.existsSync(path.join(config.server.publicDir, "index.html"))) {
         console.warn("Frontend não encontrado em public/. Rode `npm run build` (ou use `npm run dev`).");
     }

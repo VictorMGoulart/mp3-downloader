@@ -70,4 +70,10 @@ describe("proxyAgentFor", () => {
     it("ignora proxy SOCKS (não suportado nesta consulta)", () => {
         expect(proxyAgentFor("socks5://proxy.example:1080")).toBeNull();
     });
+
+    it("reaproveita o agente de cada URL (um por sessão sticky)", () => {
+        const a = proxyAgentFor("http://u-session-1:p@gw:1");
+        expect(proxyAgentFor("http://u-session-1:p@gw:1")).toBe(a);
+        expect(proxyAgentFor("http://u-session-2:p@gw:1")).not.toBe(a);
+    });
 });

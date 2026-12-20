@@ -1,6 +1,7 @@
 import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { config } from "../config";
 import { isVideoId } from "./validation";
+import { maskSecrets, proxyPool } from "./proxyPool";
 
 /**
  * Consulta à API interna do YouTube Music (a mesma que o player web usa).
@@ -56,45 +57,65 @@ export function parseNextResponse(json: unknown): MusicTrack | null {
     return { videoId, title, artist, album: typeof albumRun?.text === "string" ? albumRun.text.trim() : undefined };
 }
 
-let proxyAgent: ProxyAgent | null | undefined;
+/** Agentes por URL de proxy (cada sessão sticky tem a sua URL). Poucos: os mais antigos são fechados. */
+const agents = new Map<string, ProxyAgent>();
+const MAX_AGENTS = 16;
 
 /**
- * Agente para sair pelo mesmo proxy do yt-dlp (YTDLP_PROXY). Sem ele, esta consulta sairia
- * direto do servidor, e IPs de datacenter costumam ser bloqueados pelo YouTube.
- * Só proxies HTTP(S); com SOCKS, a consulta sai direto.
+ * Agente para sair pelo mesmo proxy do yt-dlp. Sem ele, esta consulta sairia direto do servidor,
+ * e IPs de datacenter costumam ser bloqueados pelo YouTube. Só proxies HTTP(S) — a config recusa
+ * SOCKS com o fallback do YouTube Music ligado (o suporte a SOCKS do undici ainda é experimental).
  */
 export function proxyAgentFor(proxy: string | undefined): ProxyAgent | null {
-    if (!proxy) return null;
-    if (!/^https?:\/\//i.test(proxy)) {
-        console.warn("[ytmusic] YTDLP_PROXY não é HTTP(S); a consulta ao YouTube Music sai sem proxy.");
-        return null;
+    if (!proxy || !/^https?:\/\//i.test(proxy)) return null;
+    let agent = agents.get(proxy);
+    if (agent) {
+        agents.delete(proxy);
+    } else {
+        agent = new ProxyAgent(proxy);
     }
-    return new ProxyAgent(proxy);
+    agents.set(proxy, agent);
+    while (agents.size > MAX_AGENTS) {
+        const [oldUrl, old] = agents.entries().next().value as [string, ProxyAgent];
+        agents.delete(oldUrl);
+        void old.close().catch(() => {});
+    }
+    return agent;
 }
 
 /** Faixa que o YouTube Music tocaria para este ID. Nunca lança: em falha retorna null. */
 export async function musicNext(videoId: string, signal?: AbortSignal): Promise<MusicTrack | null> {
     if (!config.ytdlp.musicFallback || signal?.aborted) return null;
-    if (proxyAgent === undefined) proxyAgent = proxyAgentFor(config.ytdlp.proxy);
+    const pool = proxyPool();
+    const lease = pool.acquire("ytmusic");
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 15_000);
     const onAbort = () => ctrl.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
+    const started = Date.now();
     try {
         const res = await undiciFetch(ENDPOINT, {
             method: "POST",
             headers: { "Content-Type": "application/json", Origin: "https://music.youtube.com" },
             body: JSON.stringify({ videoId, isAudioOnly: true, context: { client: CLIENT } }),
             signal: ctrl.signal,
-            dispatcher: proxyAgent ?? undefined,
+            dispatcher: proxyAgentFor(lease?.url) ?? undefined,
         });
         if (!res.ok) {
+            await res.body?.cancel();
+            pool.report(lease, res.status === 429 ? "ratelimited" : res.status === 403 ? "forbidden" : "fatal");
             console.warn(`[ytmusic] ${videoId}: HTTP ${res.status}`);
             return null;
         }
-        return parseNextResponse(await res.json());
+        const json = await res.json();
+        pool.report(lease, "ok", Date.now() - started);
+        return parseNextResponse(json);
     } catch (err) {
-        if (!signal?.aborted) console.warn(`[ytmusic] ${videoId}: ${(err as Error).message}`);
+        if (!signal?.aborted) {
+            const message = maskSecrets((err as Error).message);
+            pool.report(lease, /proxy|tunnel|407/i.test(message) ? "proxy" : "network");
+            console.warn(`[ytmusic] ${videoId}: ${message}`);
+        }
         return null;
     } finally {
         clearTimeout(timer);
