@@ -9,6 +9,8 @@ import { flushMetadataCache } from "./helper/youtube.adapter";
 import { zipFolder } from "./helper/zipper";
 import { JobQueue, TrackTimeEstimator, estimateRetryAfter } from "./helper/jobQueue";
 import { ProgressTracker } from "./helper/jobProgress";
+import { fileSize, logStage } from "./helper/log";
+import { metrics } from "./helper/metrics";
 import { removeQuietly } from "./helper/fsRetry";
 import { clientIp, createRateLimiter } from "./helper/rateLimit";
 import { DownloadItem, ValidationError, parseDownloadRequest, parseYoutubeUrl, safeFilename } from "./helper/validation";
@@ -254,6 +256,7 @@ async function downloadWithRetries(
             await downloadMP3(url, filename, job.tempFolder, item.author, item.title, item.album, {
                 onProgress,
                 signal: job.abort.signal,
+                attempt,
             });
             return true;
         } catch (err) {
@@ -323,6 +326,7 @@ async function runQueue(job: JobData) {
                     const skipped = job.items[next++];
                     failures.push(skipped.title);
                     job.failedIds.push(skipped.id);
+                    metrics.track("download", false);
                     job.completedCount++;
                 }
                 job.currentIndex = job.completedCount;
@@ -347,6 +351,7 @@ async function runQueue(job: JobData) {
 
             job.progress.set(i, 100);
             job.completedCount++;
+            metrics.track("download", ok);
             job.currentIndex = job.completedCount;
             if (!ok) {
                 failures.push(item.title);
@@ -369,8 +374,10 @@ async function runQueue(job: JobData) {
     job.message = "Compactando arquivos...";
     broadcastJob(job);
 
+    const zipStartedAt = Date.now();
     try {
         const mp3Count = await zipFolder(job.tempFolder, job.zipPath);
+        logStage({ stage: "zip", durationMs: Date.now() - zipStartedAt, ok: true, items: mp3Count, bytes: fileSize(job.zipPath) });
         removeQuietly(job.tempFolder);
         if (job.abort.signal.aborted) return;
         job.mp3Count = mp3Count;
@@ -386,6 +393,7 @@ async function runQueue(job: JobData) {
             else if (failures.length) job.message += ` · falharam: ${failures.join(", ")}`;
         }
     } catch (err) {
+        logStage({ stage: "zip", durationMs: Date.now() - zipStartedAt, ok: false });
         console.error("[zip]", err);
         job.status = "error";
         job.message = "Erro ao gerar o arquivo ZIP.";
@@ -481,6 +489,7 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
         };
         fs.mkdirSync(job.tempFolder, { recursive: true });
         jobs.set(id, job);
+        metrics.jobAccepted();
 
         // Começa na hora se houver slot livre; senão espera na fila (status "queued").
         if (downloadQueue.submit(job) === "queued") {
@@ -547,6 +556,13 @@ app.get("/api/status", async (_req: Request, res: Response) => {
         activeJobs: activeJobs(),
         uptime: Math.round(process.uptime()),
     });
+});
+
+/** Métricas agregadas (Prometheus). Só totais: nada de IDs, URLs ou IPs. */
+app.get("/metrics", (_req: Request, res: Response) => {
+    res.type("text/plain; version=0.0.4; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(metrics.render({ activeJobs: activeJobs(), queuedJobs: downloadQueue.queuedJobs.length }));
 });
 
 app.use("/api", (_req: Request, res: Response) => {

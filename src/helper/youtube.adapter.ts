@@ -12,6 +12,8 @@ import {
 } from "./metadata";
 import { TtlCache } from "./cache";
 import { persistCache } from "./persistentCache";
+import { fileSize, logStage } from "./log";
+import { metrics } from "./metrics";
 import { renameWithRetry, removeQuietly } from "./fsRetry";
 import { writeTags } from "./tags";
 import { musicNext } from "./ytmusic";
@@ -282,6 +284,7 @@ function logMetadataFailure(result: RunResult) {
 
 async function streamInfos(targets: string[], onInfo: (info: any) => void, signal?: AbortSignal) {
     if (targets.length === 0) return null;
+    const startedAt = Date.now();
     try {
         const result = await runYtDlp(buildArgs(["--skip-download", "--no-playlist", "--ignore-errors", "--dump-json"], targets), {
             timeoutMs: config.ytdlp.topicLookupTimeoutMs * targets.length,
@@ -295,6 +298,10 @@ async function streamInfos(targets: string[], onInfo: (info: any) => void, signa
             },
         });
         logMetadataFailure(result);
+        if (!result.aborted) {
+            const ok = result.code === 0 && !result.timedOut;
+            logStage({ stage: "metadata_batch", durationMs: Date.now() - startedAt, ok, items: targets.length });
+        }
         return result;
     } catch (err) {
         console.warn("[metadata]", (err as Error).message);
@@ -315,6 +322,7 @@ async function resolveChunk(chunk: Video[], onResolved: OnResolved, signal?: Abo
     const finish = (v: Video, originalId: string, cache = true) => {
         done.add(v);
         if (cache) metadataCache.set(originalId, snapshot(v));
+        metrics.track("metadata", v.metadataSource === "youtube-music");
         onResolved(originalId, v);
     };
 
@@ -389,6 +397,7 @@ export function chunk<T>(items: T[], size: number): T[][] {
 export async function listPlaylist(url: string, signal?: AbortSignal): Promise<Video[]> {
     const videos: Video[] = [];
     const seen = new Set<string>();
+    const startedAt = Date.now();
 
     const result = await runYtDlp(
         buildArgs(
@@ -417,6 +426,9 @@ export async function listPlaylist(url: string, signal?: AbortSignal): Promise<V
         }
     );
 
+    if (!result.aborted) {
+        logStage({ stage: "list", durationMs: Date.now() - startedAt, ok: videos.length > 0, items: videos.length });
+    }
     if (videos.length === 0) {
         if (result.aborted) return [];
         if (result.timedOut) throw new Error("Tempo esgotado ao buscar a playlist.");
@@ -459,6 +471,8 @@ export interface DownloadCallbacks {
     onProgress?: (percent: number, rawMessage: string) => void;
     /** Cancela o download em andamento (mata o yt-dlp). */
     signal?: AbortSignal;
+    /** Número da tentativa (1 = primeira), só para logs/métricas. */
+    attempt?: number;
 }
 
 const PROGRESS_RE = /\[download\]\s+([\d.]+)%/;
@@ -541,6 +555,7 @@ export async function downloadMP3(
         if (m && callbacks?.onProgress) callbacks.onProgress(parseFloat(m[1]), line.trim());
     };
 
+    const startedAt = Date.now();
     const result = await runYtDlp(args, {
         timeoutMs: config.ytdlp.downloadTimeoutMs,
         kind: "download",
@@ -550,21 +565,43 @@ export async function downloadMP3(
     });
 
     if (result.aborted) throw new DownloadError("Download cancelado.", false);
-    if (result.timedOut) throw new DownloadError("Tempo esgotado no download.", true);
 
     const file = path.join(downloadFolder, `${filename}.mp3`);
+    const logDownload = (ok: boolean) =>
+        logStage({
+            stage: "download",
+            durationMs: Date.now() - startedAt,
+            ok,
+            attempt: callbacks?.attempt,
+            bytes: ok ? fileSize(file) : undefined,
+        });
+    if (result.timedOut) {
+        logDownload(false);
+        throw new DownloadError("Tempo esgotado no download.", true);
+    }
+
     if (result.code !== 0) {
         // O áudio já foi convertido e só a troca final do arquivo falhou (antivírus/indexador do Windows
         // segurando o arquivo): conclui a troca aqui em vez de baixar tudo de novo.
         const recovered = LOCKED_RENAME_RE.test(result.stderr) && (await recoverLockedRename(downloadFolder, filename));
-        if (!recovered) throw classifyYtDlpFailure(result.stderr, result.code);
+        if (!recovered) {
+            logDownload(false);
+            throw classifyYtDlpFailure(result.stderr, result.code);
+        }
     }
 
-    if (!fs.existsSync(file)) throw new DownloadError("Arquivo MP3 não foi gerado.", true);
+    if (!fs.existsSync(file)) {
+        logDownload(false);
+        throw new DownloadError("Arquivo MP3 não foi gerado.", true);
+    }
+    logDownload(true);
     // Tags editadas pelo usuário são gravadas direto com o ffmpeg (o yt-dlp gravaria as do YouTube).
+    const tagsStartedAt = Date.now();
     try {
         await writeTags(file, { title, artist: author, album });
+        logStage({ stage: "tags", durationMs: Date.now() - tagsStartedAt, ok: true });
     } catch (err) {
+        logStage({ stage: "tags", durationMs: Date.now() - tagsStartedAt, ok: false });
         throw new DownloadError(`Falha ao gravar as tags: ${(err as Error).message}`, true);
     }
 }
