@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { config, resolveCookiesFile, type AppConfig } from "../config";
+import { maskUrlCredentials } from "./security";
 
 /**
  * Camada única de acesso ao binário do yt-dlp:
@@ -119,7 +120,9 @@ export async function runYtDlp(args: string[], opts: RunOptions): Promise<RunRes
             };
 
             const out = lineReader(opts.onStdoutLine);
-            const err = lineReader((line) => {
+            // stderr pode citar a URL do proxy (com usuário/senha): mascara antes de qualquer uso.
+            const err = lineReader((raw) => {
+                const line = maskUrlCredentials(raw);
                 stderr = (stderr + line + "\n").slice(-4000);
                 opts.onStderrLine?.(line);
             });

@@ -2,7 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DownloadError, applyReplacement, classifyYtDlpFailure, removePartialFiles, unavailableIdsFrom } from "./youtube.adapter";
+import {
+    DownloadError,
+    applyReplacement,
+    classifyYtDlpFailure,
+    durationFilter,
+    outputTemplate,
+    removePartialFiles,
+    unavailableIdsFrom,
+} from "./youtube.adapter";
 import { removeQuietly, renameWithRetry } from "./fsRetry";
 
 describe("classifyYtDlpFailure", () => {
@@ -121,5 +129,31 @@ describe("vídeos indisponíveis", () => {
             replaced: true,
             unavailable: false,
         });
+    });
+});
+
+describe("outputTemplate", () => {
+    it("escapa % para o yt-dlp não expandir campos vindos do título", () => {
+        const t = outputTemplate("/data/job", "100% %(title)s - %(id)s");
+        expect(t).toBe(path.join("/data/job", "100%% %%(title)s - %%(id)s") + ".%(ext)s");
+    });
+
+    it("nome sem % fica igual", () => {
+        expect(outputTemplate("/data/job", "Artista - Faixa")).toBe(path.join("/data/job", "Artista - Faixa") + ".%(ext)s");
+    });
+});
+
+describe("durationFilter", () => {
+    it("monta o --match-filter só com limite", () => {
+        expect(durationFilter(0)).toEqual([]);
+        expect(durationFilter(1200)).toEqual(["--match-filter", "!is_live & duration <=? 1200"]);
+    });
+});
+
+describe("classifyYtDlpFailure mascara credenciais", () => {
+    it("não vaza usuário/senha do proxy", () => {
+        const err = classifyYtDlpFailure("ERROR: Unable to connect to proxy http://u:p4ss@gate.exemplo:7000", 1);
+        expect(err.message).not.toContain("p4ss");
+        expect(err.message).toContain("http://***@gate.exemplo:7000");
     });
 });

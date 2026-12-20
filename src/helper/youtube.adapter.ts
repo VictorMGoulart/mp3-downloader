@@ -15,6 +15,7 @@ import { renameWithRetry, removeQuietly } from "./fsRetry";
 import { writeTags } from "./tags";
 import { musicNext } from "./ytmusic";
 import { isVideoId } from "./validation";
+import { PublicError, maskUrlCredentials } from "./security";
 import { type RunResult, buildArgs, explainYtDlpError, runYtDlp } from "./ytdlp";
 
 export function formatDuration(seconds?: number | string | null): string {
@@ -402,10 +403,10 @@ export async function listPlaylist(url: string, signal?: AbortSignal): Promise<V
 
     if (videos.length === 0) {
         if (result.aborted) return [];
-        if (result.timedOut) throw new Error("Tempo esgotado ao buscar a playlist.");
+        if (result.timedOut) throw new PublicError("Tempo esgotado ao buscar a playlist.", 504);
         const explained = explainYtDlpError(result.stderr);
-        if (explained) throw new Error(explained);
-        if (result.code !== 0) console.error("[yt-dlp playlist]", result.stderr.slice(-1000));
+        if (explained) throw new PublicError(explained, 502);
+        if (result.code !== 0) console.error("[yt-dlp playlist]", maskUrlCredentials(result.stderr.slice(-1000)));
         return [];
     }
 
@@ -471,7 +472,8 @@ export function classifyYtDlpFailure(stderr: string, code: number | null): Downl
     // Mensagens conhecidas (privado, anti-bot, 429) não melhoram tentando de novo agora.
     if (explained) return new DownloadError(explained, false, /Private video|Video unavailable/i.test(stderr));
     const last = stderr.trim().split(/\r?\n/).filter((l) => /ERROR/.test(l)).pop() ?? stderr.slice(-300).trim();
-    return new DownloadError(`yt-dlp saiu com código ${code}: ${last}`, TRANSIENT_RE.test(stderr));
+    // A mensagem vai para o navegador (SSE): nunca pode levar usuário/senha do proxy.
+    return new DownloadError(`yt-dlp saiu com código ${code}: ${maskUrlCredentials(last)}`, TRANSIENT_RE.test(stderr));
 }
 
 /** O yt-dlp não conseguiu trocar o arquivo final (bloqueado no Windows)? */
@@ -491,6 +493,25 @@ export function removePartialFiles(folder: string, filename: string, keepMp3 = f
         removeQuietly(path.join(folder, file));
     }
 }
+
+/**
+ * Caminho para o `-o` do yt-dlp. O `-o` é um template: `%(campo)s` no nome da faixa (título editado
+ * pelo usuário) seria expandido pelo yt-dlp, então todo `%` literal vira `%%`.
+ * `filename` deve vir de `safeFilename` (já sem separadores e limitado em bytes).
+ */
+export function outputTemplate(folder: string, filename: string): string {
+    return `${path.join(folder, filename).replace(/%/g, "%%")}.%(ext)s`;
+}
+
+/** Filtro do yt-dlp que pula vídeos longos demais (e transmissões ao vivo, que não terminam). */
+export function durationFilter(maxSeconds: number): string[] {
+    return maxSeconds > 0 ? ["--match-filter", `!is_live & duration <=? ${maxSeconds}`] : [];
+}
+
+const FILTERED_RE = /does not pass filter/i;
+
+export const durationLimitMessage = (maxSeconds: number) =>
+    `Faixa mais longa que o limite de ${Math.round(maxSeconds / 60)} min do servidor.`;
 
 /** Baixa uma faixa como MP3 com as tags informadas. Entradas já devem estar validadas. */
 export async function downloadMP3(
@@ -513,13 +534,16 @@ export async function downloadMP3(
             "0",
             "--embed-thumbnail",
             "--no-keep-video",
+            ...durationFilter(config.limits.maxVideoDurationSeconds),
             "-o",
-            path.join(downloadFolder, `${filename}.%(ext)s`),
+            outputTemplate(downloadFolder, filename),
         ],
         url
     );
 
+    let filtered = false;
     const onLine = (line: string) => {
+        if (FILTERED_RE.test(line)) filtered = true;
         const m = line.match(PROGRESS_RE);
         if (m && callbacks?.onProgress) callbacks.onProgress(parseFloat(m[1]), line.trim());
     };
@@ -533,6 +557,8 @@ export async function downloadMP3(
 
     if (result.aborted) throw new DownloadError("Download cancelado.", false);
     if (result.timedOut) throw new DownloadError("Tempo esgotado no download.", true);
+    // Pulado pelo --match-filter: o yt-dlp sai com código 0 sem gerar arquivo.
+    if (filtered) throw new DownloadError(durationLimitMessage(config.limits.maxVideoDurationSeconds), false);
 
     const file = path.join(downloadFolder, `${filename}.mp3`);
     if (result.code !== 0) {

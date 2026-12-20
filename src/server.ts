@@ -4,10 +4,11 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { config } from "./config";
-import { DownloadError, downloadMP3, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
+import { DownloadError, downloadMP3, durationLimitMessage, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
 import { zipFolder } from "./helper/zipper";
 import { removeQuietly } from "./helper/fsRetry";
-import { clientIp, createRateLimiter } from "./helper/rateLimit";
+import { clientIp, createConnectionCounter, createDailyQuota, createRateLimiter, ipBucket } from "./helper/rateLimit";
+import { PublicError, maskUrlCredentials, securityHeaders, verifyTurnstile } from "./helper/security";
 import { DownloadItem, ValidationError, parseDownloadRequest, parseYoutubeUrl, safeFilename } from "./helper/validation";
 import { getCookiesFile, getYtDlpVersion } from "./helper/ytdlp";
 import { DownloadProgressEvent } from "./type/video.type";
@@ -19,20 +20,19 @@ if (config.server.trustProxy) app.set("trust proxy", 1);
 if (config.server.corsOrigins.length) app.use(cors({ origin: config.server.corsOrigins }));
 // Sem limite de faixas por download: uma lista de alguns milhares de faixas ocupa poucos MB.
 app.use(express.json({ limit: "10mb" }));
-app.use((_req, res, next) => {
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("X-Frame-Options", "DENY");
-    next();
-});
+app.use(securityHeaders({ hsts: config.isProd }));
 app.use(express.static(config.server.publicDir, { index: "index.html", maxAge: config.isProd ? "1h" : 0 }));
 
 const limiter = createRateLimiter(
     config.limits.rateLimitPerWindow,
     config.limits.rateLimitWindowMinutes * 60_000,
     Date.now,
-    (req) => clientIp(req, config.server.clientIpHeader)
+    (req) => ipBucket(clientIp(req, config.server.clientIpHeader))
 );
+/** Chave por visitante (IPv6 agrupado por /64) para cota e conexões. */
+const visitorKey = (req: Request) => ipBucket(clientIp(req, config.server.clientIpHeader));
+const dailyQuota = createDailyQuota(config.limits.dailyTrackQuotaPerIp);
+const sseConnections = createConnectionCounter(config.limits.maxSseClientsPerIp);
 
 /** Espaço livre (MB) no disco de DATA_DIR; Infinity se não der para medir. */
 function freeDiskMb(): number {
@@ -70,6 +70,8 @@ interface JobData {
     progress: number[];
     completedCount: number;
     failedIds: string[];
+    /** Última vez que havia alguém acompanhando o progresso (SSE). Sem ninguém por muito tempo, o job é cancelado. */
+    lastClientAt: number;
 }
 
 const jobs = new Map<string, JobData>();
@@ -150,6 +152,14 @@ setInterval(() => {
     const ttl = config.storage.jobTtlMinutes * 60_000;
     // Só expira o que já terminou: um download longo (playlist grande) não pode ser cortado no meio.
     for (const job of jobs.values()) if (!isRunning(job) && Date.now() - job.lastAccess > ttl) removeJob(job);
+    // Aba fechada no meio do download: ninguém vai buscar o ZIP, então não vale gastar proxy/CPU/disco.
+    const abandonMs = config.limits.abandonedJobMinutes * 60_000;
+    for (const job of jobs.values()) {
+        if (abandonMs > 0 && isRunning(job) && job.clients.length === 0 && Date.now() - job.lastClientAt > abandonMs) {
+            console.warn(`[job] ${job.id}: sem ninguém acompanhando há ${config.limits.abandonedJobMinutes} min, cancelando`);
+            removeJob(job);
+        }
+    }
     sweepOrphans(5 * 60_000);
 }, 60_000).unref();
 
@@ -378,9 +388,33 @@ app.post("/api/playlist", limiter.middleware, async (req: Request, res: Response
     res.end();
 });
 
-app.post("/api/download", limiter.middleware, (req: Request, res: Response, next: NextFunction) => {
+app.post("/api/download", limiter.middleware, async (req: Request, res: Response, next: NextFunction) => {
     try {
         const { items, zipName } = parseDownloadRequest(req.body, config.limits.maxTracksPerJob);
+
+        // Anti-robô opcional (Cloudflare Turnstile): só vale com TURNSTILE_SECRET_KEY definida.
+        if (config.turnstile.secretKey) {
+            const check = await verifyTurnstile(
+                req.body?.turnstileToken,
+                config.turnstile.secretKey,
+                clientIp(req, config.server.clientIpHeader)
+            );
+            if (!check.ok && check.reason === "unavailable") {
+                res.setHeader("Retry-After", "30");
+                return res.status(503).json({ error: "Não foi possível confirmar a verificação anti-robô. Tente novamente." });
+            }
+            if (!check.ok) return res.status(403).json({ error: "Verificação anti-robô inválida ou expirada. Recarregue a página." });
+        }
+
+        // Duração já conhecida pela listagem: recusa cedo. O yt-dlp confere de novo no download (--match-filter).
+        const maxDuration = config.limits.maxVideoDurationSeconds;
+        const tooLong = maxDuration > 0 ? items.filter((i) => (i.durationSeconds ?? 0) > maxDuration) : [];
+        if (tooLong.length) {
+            const names = tooLong.slice(0, 5).map((i) => `"${i.title}"`).join(", ") + (tooLong.length > 5 ? "..." : "");
+            return res.status(400).json({
+                error: `${durationLimitMessage(maxDuration)} Desmarque ${tooLong.length === 1 ? "a faixa" : `as ${tooLong.length} faixas`}: ${names}.`,
+            });
+        }
 
         if (diskLow()) {
             res.setHeader("Retry-After", "300");
@@ -389,6 +423,15 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
         if (activeJobs() >= config.limits.maxConcurrentJobs) {
             res.setHeader("Retry-After", "30");
             return res.status(503).json({ error: "Servidor ocupado com outros downloads. Tente novamente em instantes." });
+        }
+
+        const quota = dailyQuota.consume(visitorKey(req), items.length);
+        if (!quota.allowed) {
+            res.setHeader("Retry-After", String(quota.retryAfterSec));
+            const left = Math.max(0, quota.remaining);
+            return res.status(429).json({
+                error: `Limite diário de ${config.limits.dailyTrackQuotaPerIp} faixas atingido${left ? ` (restam ${left} hoje)` : ""}. Tente novamente amanhã.`,
+            });
         }
 
         const id = crypto.randomUUID();
@@ -410,6 +453,7 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
             progress: items.map(() => 0),
             completedCount: 0,
             failedIds: [],
+            lastClientAt: Date.now(),
         };
         fs.mkdirSync(job.tempFolder, { recursive: true });
         jobs.set(id, job);
@@ -431,6 +475,15 @@ app.post("/api/download", limiter.middleware, (req: Request, res: Response, next
 app.get("/api/progress/:jobId", (req: Request, res: Response) => {
     const job = jobs.get(String(req.params.jobId));
     if (!job) return res.status(404).json({ error: "Job não encontrado." });
+    if (job.clients.length >= config.limits.maxSseClientsPerJob) {
+        res.setHeader("Retry-After", "10");
+        return res.status(429).json({ error: "Muitas conexões acompanhando este download." });
+    }
+    const releaseSlot = sseConnections.acquire(visitorKey(req));
+    if (!releaseSlot) {
+        res.setHeader("Retry-After", "10");
+        return res.status(429).json({ error: "Muitas conexões abertas. Feche outras abas e tente de novo." });
+    }
 
     res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -439,13 +492,16 @@ app.get("/api/progress/:jobId", (req: Request, res: Response) => {
         "X-Accel-Buffering": "no", // desliga buffer do Nginx
     });
     job.clients.push(res);
+    job.lastClientAt = Date.now();
     broadcastJob(job);
 
     // Mantém a conexão viva atrás de proxies que derrubam conexões ociosas
     const ping = setInterval(() => res.write(": ping\n\n"), 20_000);
     req.on("close", () => {
         clearInterval(ping);
+        releaseSlot();
         job.clients = job.clients.filter((c) => c !== res);
+        job.lastClientAt = Date.now();
     });
 });
 
@@ -475,10 +531,11 @@ app.get("/api/status", async (_req: Request, res: Response) => {
     const ytdlpVersion = await getYtDlpVersion();
     res.status(ytdlpVersion ? 200 : 503).json({
         status: ytdlpVersion ? "ok" : "degraded",
-        ytdlpVersion,
-        cookiesConfigured: getCookiesFile() !== null,
+        // Em produção não expõe versão exata nem se há cookies (ajudaria a mirar falhas conhecidas).
+        ...(config.isProd ? {} : { ytdlpVersion, cookiesConfigured: getCookiesFile() !== null }),
         activeJobs: activeJobs(),
         uptime: Math.round(process.uptime()),
+        turnstileSiteKey: config.turnstile.secretKey ? (config.turnstile.siteKey ?? null) : null,
     });
 });
 
@@ -491,8 +548,11 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ValidationError) return res.status(400).json({ error: err.message });
     if (err?.type === "entity.too.large") return res.status(413).json({ error: "Requisição muito grande." });
     if (err instanceof SyntaxError) return res.status(400).json({ error: "JSON inválido." });
-    console.error("[api]", err);
-    res.status(500).json({ error: err?.message || "Erro interno." });
+    if (err instanceof PublicError) return res.status(err.status).json({ error: err.message });
+    // Detalhes só no log: a mensagem pode ter caminhos, comandos ou a URL do proxy.
+    const requestId = crypto.randomUUID();
+    console.error(`[api] ${requestId}`, maskUrlCredentials(err?.stack || String(err)));
+    res.status(500).json({ error: "Erro interno. Tente novamente mais tarde.", requestId });
 });
 
 // ---------- Boot ----------
