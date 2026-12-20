@@ -127,7 +127,7 @@ O `GET /api/status` mostra a versão do yt-dlp e se há cookies configurados. O 
 
 ## Site público: limites
 
-Os padrões em produção já limitam abuso: `RATE_LIMIT_MAX=20` requisições por IP a cada 15 min, `MAX_CONCURRENT_JOBS=2`. Não há limite de músicas por download nem de faixas por playlist; se precisar, defina `MAX_TRACKS_PER_JOB` e `MAX_PLAYLIST_ITEMS` (0 = sem limite). Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
+Os padrões em produção já limitam abuso: `RATE_LIMIT_MAX=20` requisições por IP a cada 15 min, `MAX_CONCURRENT_JOBS=2`; downloads além disso esperam numa fila (`MAX_QUEUED_JOBS=10`, depois 503 com `Retry-After`). Métricas agregadas ficam em `GET /metrics` (formato Prometheus) e cada etapa gera uma linha de log JSON. Não há limite de músicas por download nem de faixas por playlist; se precisar, defina `MAX_TRACKS_PER_JOB` e `MAX_PLAYLIST_ITEMS` (0 = sem limite). Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
 
 Atrás de proxy reverso (padrão em PaaS), `TRUST_PROXY=true` (padrão em produção) garante que o rate limit use o IP real do visitante.
 
