@@ -11,7 +11,8 @@ export async function zipFolder(source: string, out: string): Promise<number> {
         }
 
         const output = fs.createWriteStream(out);
-        const archive = archiver("zip", { zlib: { level: 9 } });
+        // MP3 já é comprimido: deflate gasta CPU e quase não reduz o tamanho. "store" só copia os bytes.
+        const archive = archiver("zip", { store: true });
 
         let mp3Count = 0;
 
