@@ -4,7 +4,7 @@
 FROM denoland/deno:bin-2.9.9@sha256:74bca2de49326b26819757c96ba4f88a1dc38e4e63e02793a34891a5f5e704b9 AS deno
 
 # ---------- Build (frontend + backend) ----------
-FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
+FROM node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370 AS build
 WORKDIR /app
 
 COPY package*.json ./
@@ -17,7 +17,7 @@ RUN npm run build && npm prune --omit=dev
 
 
 # ---------- Runtime ----------
-FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+FROM node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
 
 # HOME/caches apontam para áreas graváveis: a raiz do container é somente leitura (deploy/compose.yml).
 #   /tmp        tmpfs (cookies, arquivos temporários do pip/ffmpeg)
