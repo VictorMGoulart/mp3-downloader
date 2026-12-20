@@ -212,8 +212,11 @@ Os padrões em produção já limitam abuso:
 | `ABANDONED_JOB_MINUTES` | 10 | Cancela o download se a aba foi fechada |
 | `MAX_SSE_CLIENTS_PER_JOB` / `_PER_IP` | 3 / 10 | Conexões de progresso abertas |
 | `TURNSTILE_SECRET_KEY` | vazio | Anti-robô da Cloudflare (opcional, ver abaixo) |
+| `MAX_QUEUED_JOBS` | 10 | Downloads além de `MAX_CONCURRENT_JOBS` esperam numa fila; com ela cheia, 503 com `Retry-After` |
 
 Playlists grandes ocupam disco proporcional (~8 MB por faixa) até o ZIP ser descartado. Os ZIPs expiram após `JOB_TTL_MINUTES` sem uso. Ajuste conforme a máquina.
+
+Métricas agregadas ficam em `GET /metrics` (formato Prometheus) e cada etapa gera uma linha de log JSON.
 
 Atrás de proxy reverso (padrão em PaaS), `TRUST_PROXY=true` (padrão em produção) garante que o rate limit use o IP real do visitante.
 

@@ -5,7 +5,12 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import { config } from "./config";
 import { DownloadError, downloadMP3, durationLimitMessage, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
+import { flushMetadataCache } from "./helper/youtube.adapter";
 import { zipFolder } from "./helper/zipper";
+import { JobQueue, TrackTimeEstimator, estimateRetryAfter } from "./helper/jobQueue";
+import { ProgressTracker } from "./helper/jobProgress";
+import { fileSize, logStage } from "./helper/log";
+import { metrics } from "./helper/metrics";
 import { removeQuietly } from "./helper/fsRetry";
 import { clientIp, createConnectionCounter, createDailyQuota, createRateLimiter, ipBucket } from "./helper/rateLimit";
 import { PublicError, maskUrlCredentials, securityHeaders, verifyTurnstile } from "./helper/security";
@@ -23,7 +28,19 @@ if (config.server.corsOrigins.length) app.use(cors({ origin: config.server.corsO
 // Sem limite de faixas por download: uma lista de alguns milhares de faixas ocupa poucos MB.
 app.use(express.json({ limit: "10mb" }));
 app.use(securityHeaders({ hsts: config.isProd }));
-app.use(express.static(config.server.publicDir, { index: "index.html", maxAge: config.isProd ? "1h" : 0 }));
+// Arquivos de /assets têm hash no nome (Vite): podem ficar em cache para sempre.
+// index.html sempre revalida, para pegar o build novo logo após um deploy.
+app.use(
+    express.static(config.server.publicDir, {
+        index: "index.html",
+        maxAge: config.isProd ? "1h" : 0,
+        setHeaders: (res, filePath) => {
+            const rel = path.relative(config.server.publicDir, filePath).split(path.sep).join("/");
+            if (rel.startsWith("assets/")) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            else if (rel === "index.html") res.setHeader("Cache-Control", "no-cache");
+        },
+    })
+);
 
 const limiter = createRateLimiter(
     config.limits.rateLimitPerWindow,
@@ -68,10 +85,14 @@ interface JobData {
     /** Cancela o processamento quando o job é descartado. */
     abort: AbortController;
     mp3Count?: number;
-    /** Progresso (0–100) de cada faixa, pelo índice. */
-    progress: number[];
+    /** Progresso (0–100) de cada faixa, pelo índice (soma incremental). */
+    progress: ProgressTracker;
     completedCount: number;
     failedIds: string[];
+    /** Quantos failedIds já foram enviados a todos os clientes (evita reenviar a lista a cada evento). */
+    failedSent: number;
+    /** Quando saiu da fila e começou a baixar. */
+    startedAt?: number;
     /** Última vez que havia alguém acompanhando o progresso (SSE). Sem ninguém por muito tempo, o job é cancelado. */
     lastClientAt: number;
 }
@@ -80,30 +101,73 @@ const jobs = new Map<string, JobData>();
 const isRunning = (j: JobData) => j.status === "pending" || j.status === "downloading" || j.status === "zipping";
 const activeJobs = () => [...jobs.values()].filter(isRunning).length;
 
-function broadcastJob(job: JobData) {
+/**
+ * Envia o estado do job pelo SSE. Com `only`, manda o estado completo só para esse cliente
+ * (recém-conectado) em vez de repetir para todos.
+ */
+function broadcastJob(job: JobData, only?: Response) {
+    const final = job.status === "completed" || job.status === "error";
+    const withFailed = only !== undefined || final || job.failedIds.length !== job.failedSent;
     const payload: DownloadProgressEvent = {
         jobId: job.id,
         status: job.status,
+        queuePosition: job.status === "queued" ? downloadQueue.position(job) : undefined,
         currentIndex: job.currentIndex,
         totalCount: job.totalCount,
         currentVideo: job.currentItem
             ? { id: job.currentItem.id, title: job.currentItem.title, author: job.currentItem.author }
             : undefined,
         percent: job.percent,
-        overallPercent: job.progress.length ? job.progress.reduce((a, b) => a + b, 0) / job.progress.length : 0,
+        overallPercent: job.progress.overall,
         completedCount: job.completedCount,
-        failedIds: job.failedIds,
+        failedIds: withFailed ? job.failedIds : undefined,
         message: job.message,
         downloadUrl: job.status === "completed" ? `/api/download/${job.id}/zip` : undefined,
     };
+    if (!only && withFailed) job.failedSent = job.failedIds.length;
     const data = `data: ${JSON.stringify(payload)}\n\n`;
-    for (const client of job.clients) {
+    for (const client of only ? [only] : job.clients) {
         try {
             client.write(data);
         } catch {
             // cliente desconectado
         }
     }
+}
+
+// ---------- Fila de downloads ----------
+const trackTimes = new TrackTimeEstimator();
+const queueMessage = (position: number) => `Na fila (posição ${position}). Aguardando outros downloads terminarem...`;
+
+const downloadQueue = new JobQueue<JobData>(
+    config.limits.maxConcurrentJobs,
+    config.limits.maxQueuedJobs,
+    startJob,
+    () => {
+        // A fila andou: avisa cada job que continua esperando da nova posição.
+        for (const job of downloadQueue.queuedJobs) {
+            job.message = queueMessage(downloadQueue.position(job));
+            broadcastJob(job);
+        }
+    }
+);
+
+function startJob(job: JobData): Promise<void> {
+    job.status = "pending";
+    job.startedAt = Date.now();
+    job.message = "Iniciando fila de downloads...";
+    return processDownloadQueue(job).then(
+        () => {
+            if (job.status === "completed") trackTimes.record(Date.now() - job.startedAt!, job.totalCount);
+        },
+        (err) => {
+            console.error("[job]", err);
+            job.status = "error";
+            job.message = "Erro inesperado no processamento.";
+            job.lastAccess = Date.now();
+            broadcastJob(job);
+        }
+    );
 }
 
 function removeJobFiles(job: JobData) {
@@ -118,6 +182,7 @@ function removeJobFiles(job: JobData) {
 function removeJob(job: JobData) {
     const running = isRunning(job);
     job.abort.abort();
+    if (job.status === "queued") downloadQueue.remove(job); // nunca começou: só sai da fila
     if (!running) removeJobFiles(job);
     for (const c of job.clients) c.end();
     jobs.delete(job.id);
@@ -153,7 +218,10 @@ function sweepOrphans(minAgeMs: number) {
 setInterval(() => {
     const ttl = config.storage.jobTtlMinutes * 60_000;
     // Só expira o que já terminou: um download longo (playlist grande) não pode ser cortado no meio.
-    for (const job of jobs.values()) if (!isRunning(job) && Date.now() - job.lastAccess > ttl) removeJob(job);
+    // Jobs na fila também não expiram: ainda vão rodar.
+    for (const job of jobs.values()) {
+        if (!isRunning(job) && job.status !== "queued" && Date.now() - job.lastAccess > ttl) removeJob(job);
+    }
     // Aba fechada no meio do download: ninguém vai buscar o ZIP, então não vale gastar proxy/CPU/disco.
     const abandonMs = config.limits.abandonedJobMinutes * 60_000;
     for (const job of jobs.values()) {
@@ -210,6 +278,7 @@ async function downloadWithRetries(
             await downloadMP3(url, filename, job.tempFolder, item.author, item.title, item.album, {
                 onProgress,
                 signal: job.abort.signal,
+                attempt,
                 lease,
                 playerClient,
             });
@@ -309,6 +378,7 @@ async function runQueue(job: JobData) {
                     const skipped = job.items[next++];
                     failures.push(skipped.title);
                     job.failedIds.push(skipped.id);
+                    metrics.track("download", false);
                     job.completedCount++;
                 }
                 job.currentIndex = job.completedCount;
@@ -325,14 +395,15 @@ async function runQueue(job: JobData) {
 
             const filename = uniqueFilename(safeFilename(`${item.author} - ${item.title}`, item.id), usedNames);
             const ok = await downloadWithRetries(job, item, filename, (percent) => {
-                job.progress[i] = percent;
+                job.progress.set(i, percent);
                 job.percent = Math.round(percent);
                 throttledBroadcast();
             });
             if (job.abort.signal.aborted) return;
 
-            job.progress[i] = 100;
+            job.progress.set(i, 100);
             job.completedCount++;
+            metrics.track("download", ok);
             job.currentIndex = job.completedCount;
             if (!ok) {
                 failures.push(item.title);
@@ -355,8 +426,10 @@ async function runQueue(job: JobData) {
     job.message = "Compactando arquivos...";
     broadcastJob(job);
 
+    const zipStartedAt = Date.now();
     try {
         const mp3Count = await zipFolder(job.tempFolder, job.zipPath);
+        logStage({ stage: "zip", durationMs: Date.now() - zipStartedAt, ok: true, items: mp3Count, bytes: fileSize(job.zipPath) });
         removeQuietly(job.tempFolder);
         if (job.abort.signal.aborted) return;
         job.mp3Count = mp3Count;
@@ -372,6 +445,7 @@ async function runQueue(job: JobData) {
             else if (failures.length) job.message += ` · falharam: ${failures.join(", ")}`;
         }
     } catch (err) {
+        logStage({ stage: "zip", durationMs: Date.now() - zipStartedAt, ok: false });
         console.error("[zip]", err);
         job.status = "error";
         job.message = "Erro ao gerar o arquivo ZIP.";
@@ -462,8 +536,9 @@ app.post("/api/download", limiter.middleware, async (req: Request, res: Response
             res.setHeader("Retry-After", "300");
             return res.status(503).json({ error: "Servidor sem espaço em disco no momento. Tente novamente mais tarde." });
         }
-        if (activeJobs() >= config.limits.maxConcurrentJobs) {
-            res.setHeader("Retry-After", "30");
+        if (downloadQueue.full) {
+            const running = downloadQueue.runningJobs.map((j) => j.totalCount - j.completedCount);
+            res.setHeader("Retry-After", String(estimateRetryAfter(running, trackTimes.secondsPerTrack)));
             return res.status(503).json({ error: "Servidor ocupado com outros downloads. Tente novamente em instantes." });
         }
 
@@ -479,7 +554,7 @@ app.post("/api/download", limiter.middleware, async (req: Request, res: Response
         const id = crypto.randomUUID();
         const job: JobData = {
             id,
-            status: "pending",
+            status: "queued",
             items,
             zipName,
             zipPath: path.join(config.storage.dataDir, `${id}.zip`),
@@ -487,26 +562,27 @@ app.post("/api/download", limiter.middleware, async (req: Request, res: Response
             currentIndex: 0,
             totalCount: items.length,
             percent: 0,
-            message: "Iniciando fila de downloads...",
+            message: "",
             clients: [],
             createdAt: Date.now(),
             lastAccess: Date.now(),
             abort: new AbortController(),
-            progress: items.map(() => 0),
+            progress: new ProgressTracker(items.length),
             completedCount: 0,
             failedIds: [],
+            failedSent: 0,
             lastClientAt: Date.now(),
         };
         fs.mkdirSync(job.tempFolder, { recursive: true });
         jobs.set(id, job);
+        metrics.jobAccepted();
 
-        processDownloadQueue(job).catch((err) => {
-            console.error("[job]", err);
-            job.status = "error";
-            job.message = "Erro inesperado no processamento.";
-            job.lastAccess = Date.now();
-            broadcastJob(job);
-        });
+        // Começa na hora se houver slot livre; senão espera na fila (status "queued").
+        if (downloadQueue.submit(job) === "queued") {
+            const queuePosition = downloadQueue.position(job);
+            job.message = queueMessage(queuePosition);
+            return res.json({ success: true, jobId: id, total: items.length, queued: true, queuePosition });
+        }
 
         res.json({ success: true, jobId: id, total: items.length });
     } catch (err) {
@@ -535,7 +611,7 @@ app.get("/api/progress/:jobId", (req: Request, res: Response) => {
     });
     job.clients.push(res);
     job.lastClientAt = Date.now();
-    broadcastJob(job);
+    broadcastJob(job, res); // estado atual só para quem acabou de conectar
 
     // Mantém a conexão viva atrás de proxies que derrubam conexões ociosas
     const ping = setInterval(() => res.write(": ping\n\n"), 20_000);
@@ -583,6 +659,13 @@ app.get("/api/status", async (_req: Request, res: Response) => {
     });
 });
 
+/** Métricas agregadas (Prometheus). Só totais: nada de IDs, URLs ou IPs. */
+app.get("/metrics", (_req: Request, res: Response) => {
+    res.type("text/plain; version=0.0.4; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(metrics.render({ activeJobs: activeJobs(), queuedJobs: downloadQueue.queuedJobs.length }));
+});
+
 app.use("/api", (_req: Request, res: Response) => {
     res.status(404).json({ error: "Rota não encontrada." });
 });
@@ -623,6 +706,7 @@ function shutdown(signal: string) {
     console.log(`${signal} recebido, encerrando...`);
     server.close(() => process.exit(0));
     for (const job of jobs.values()) removeJob(job);
+    flushMetadataCache();
     setTimeout(() => process.exit(0), 5000).unref();
 }
 process.on("SIGTERM", () => shutdown("SIGTERM"));

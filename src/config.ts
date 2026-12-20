@@ -123,6 +123,8 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             /** Faixas lidas de uma playlist. 0 = sem limite. */
             maxPlaylistItems: int(env, "MAX_PLAYLIST_ITEMS", 0, { min: 0 }),
             maxConcurrentJobs: int(env, "MAX_CONCURRENT_JOBS", 2, { min: 1 }),
+            /** Downloads esperando na fila quando todos os slots estão ocupados. 0 = recusa na hora (503). */
+            maxQueuedJobs: int(env, "MAX_QUEUED_JOBS", 10, { min: 0, max: 1000 }),
             /** Requisições por IP por janela em /api/playlist e /api/download. 0 desativa. */
             rateLimitPerWindow: int(env, "RATE_LIMIT_MAX", isProd ? 20 : 0, { min: 0 }),
             rateLimitWindowMinutes: int(env, "RATE_LIMIT_WINDOW_MINUTES", 15, { min: 1 }),
@@ -166,14 +168,18 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             topicLookupConcurrency: int(env, "YTDLP_TOPIC_LOOKUP_CONCURRENCY", 4, { min: 1, max: 16 }),
             topicLookupTimeoutMs: int(env, "YTDLP_TOPIC_LOOKUP_TIMEOUT_MS", 15000, { min: 1000 }),
             /** Faixas por processo do yt-dlp na busca de metadados (evita ~1,5 s de inicialização por faixa). */
-            metadataBatchSize: int(env, "YTDLP_METADATA_BATCH_SIZE", 5, { min: 1, max: 50 }),
+            metadataBatchSize: int(env, "YTDLP_METADATA_BATCH_SIZE", 15, { min: 1, max: 50 }),
             /** Cache de metadados por vídeo, em memória. */
             metadataCacheSize: int(env, "METADATA_CACHE_SIZE", 5000, { min: 0 }),
             metadataCacheTtlHours: int(env, "METADATA_CACHE_TTL_HOURS", 24, { min: 1 }),
+            /** Salva o cache de metadados em DATA_DIR/metadata-cache.json (sobrevive a reinícios). Desligado nos testes. */
+            metadataCachePersist: bool(env, "METADATA_CACHE_PERSIST", nodeEnv !== "test"),
             playlistTimeoutMs: int(env, "YTDLP_PLAYLIST_TIMEOUT_MS", 120_000, { min: 5000 }),
             downloadTimeoutMs: int(env, "YTDLP_DOWNLOAD_TIMEOUT_MS", 600_000, { min: 10_000 }),
             /** Novas tentativas por faixa em falhas passageiras (403, timeout, arquivo bloqueado). */
             downloadRetries: int(env, "YTDLP_DOWNLOAD_RETRIES", 2, { min: 0, max: 10 }),
+            /** Teto global de processos do yt-dlp (downloads + metadados). 0 = automático. */
+            maxProcesses: int(env, "YTDLP_MAX_PROCESSES", 0, { min: 0, max: 64 }),
             /** Faixas baixadas ao mesmo tempo em cada job. */
             downloadConcurrency: int(env, "YTDLP_DOWNLOAD_CONCURRENCY", 3, { min: 1, max: 8 }),
             /** Pausa entre downloads de um job, para reduzir chance de bloqueio. */

@@ -28,7 +28,10 @@ export type Video = {
 
 export type DownloadProgressEvent = {
     jobId: string;
-    status: "pending" | "downloading" | "zipping" | "completed" | "error";
+    /** "queued": esperando outros downloads terminarem (posição em `queuePosition`). */
+    status: "queued" | "pending" | "downloading" | "zipping" | "completed" | "error";
+    /** Posição na fila (1 = o próximo), só enquanto `status` é "queued". */
+    queuePosition?: number;
     currentIndex?: number;
     totalCount?: number;
     currentVideo?: {
@@ -41,7 +44,10 @@ export type DownloadProgressEvent = {
     overallPercent?: number;
     /** Faixas já processadas (com sucesso ou não). */
     completedCount?: number;
-    /** IDs que falharam — ficam fora do ZIP e do histórico. */
+    /**
+     * IDs que falharam — ficam fora do ZIP e do histórico.
+     * Só vem quando a lista mudou, no primeiro evento de cada conexão e sempre no evento final.
+     */
     failedIds?: string[];
     message?: string;
     downloadUrl?: string;

@@ -7,6 +7,7 @@ import {
     formatDuration,
     isMusicVideo,
     parseYtDlpVideo,
+    pickThumbnail,
     searchQuery,
 } from "./youtube.adapter";
 
@@ -127,7 +128,7 @@ describe("parseYtDlpVideo", () => {
             title: "Never Gonna Give You Up",
             metadataSource: "title",
             duration: "3:33",
-            thumbnail: "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg",
+            thumbnail: "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
         });
     });
 
@@ -157,5 +158,23 @@ describe("parseYtDlpVideo", () => {
         expect(parseYtDlpVideo({ id: "NA" })).toBeNull();
         expect(parseYtDlpVideo({ id: "[private]" })).toBeNull();
         expect(parseYtDlpVideo(null)).toBeNull();
+    });
+});
+
+describe("pickThumbnail", () => {
+    it("usa a menor miniatura com largura >= 80", () => {
+        const thumbnails = [
+            { url: "https://i.ytimg.com/a.jpg", width: 60, height: 45 },
+            { url: "https://i.ytimg.com/c.jpg", width: 336, height: 188 },
+            { url: "https://i.ytimg.com/b.jpg", width: 168, height: 94 },
+            { url: "https://i.ytimg.com/d.jpg" },
+        ];
+        expect(pickThumbnail({ thumbnails }, "dQw4w9WgXcQ")).toBe("https://i.ytimg.com/b.jpg");
+    });
+
+    it("sem largura conhecida, cai no default.jpg (120px)", () => {
+        expect(pickThumbnail({ thumbnails: [{ url: "x" }], thumbnail: "https://i.ytimg.com/maxres.jpg" }, "dQw4w9WgXcQ")).toBe(
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg"
+        );
     });
 });
