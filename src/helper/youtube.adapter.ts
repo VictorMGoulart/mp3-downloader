@@ -44,15 +44,20 @@ export function isMusicVideo(rawTitle: string, channel: string): boolean {
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() && v !== "NA" ? v.trim() : undefined);
 
-function pickThumbnail(item: any, id: string): string {
-    if (typeof item.thumbnail === "string" && item.thumbnail) return item.thumbnail;
-    if (Array.isArray(item.thumbnails) && item.thumbnails.length) {
-        // Prefere uma miniatura média (as maiores pesam e a lista mostra 40px)
-        const medium = item.thumbnails.find((t: any) => t?.url && t.width && t.width >= 300 && t.width <= 500);
-        const last = item.thumbnails[item.thumbnails.length - 1];
-        if (medium?.url || last?.url) return medium?.url || last.url;
+/**
+ * Miniatura para a LISTA (exibida em ~40px; 80px cobre telas 2x): a menor com largura ≥ 80.
+ * A capa embutida no MP3 não usa este valor — o yt-dlp escolhe a maior no --embed-thumbnail.
+ */
+export function pickThumbnail(item: any, id: string): string {
+    if (Array.isArray(item?.thumbnails)) {
+        let best: { url: string; width: number } | undefined;
+        for (const t of item.thumbnails) {
+            if (typeof t?.url !== "string" || !t.url || typeof t.width !== "number" || t.width < 80) continue;
+            if (!best || t.width < best.width) best = t;
+        }
+        if (best) return best.url;
     }
-    return `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
+    return `https://i.ytimg.com/vi/${id}/default.jpg`;
 }
 
 /** Álbum quando não há metadados: playlist de álbum oficial (OLAK5uy_) ou descrição "Provided to YouTube". */
