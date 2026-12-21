@@ -1,6 +1,6 @@
 import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { config } from "../config";
-import { isVideoId } from "./validation";
+import { isVideoId, parseDurationText } from "./validation";
 import { maskSecrets, proxyPool } from "./proxyPool";
 
 /**
@@ -15,12 +15,16 @@ export type MusicTrack = {
     videoId: string;
     title: string;
     artist: string;
-    /** Só o primeiro artista ("A" em "A & B"; "Simon & Garfunkel" é um artista só e fica inteiro). */
-    mainArtist: string;
+    /** Cada artista separado; o primeiro é o principal ("Simon & Garfunkel" é um só e fica inteiro). */
+    artists: string[];
     album?: string;
+    durationSeconds?: number;
 };
 
-const ENDPOINT = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+const API = "https://music.youtube.com/youtubei/v1";
+/** Filtro "Músicas" da busca do YouTube Music (só faixas oficiais, com álbum). */
+const SONGS_FILTER = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+const TIMEOUT_MS = 8_000;
 const CLIENT = { clientName: "WEB_REMIX", clientVersion: "1.20241111.01.00", hl: "en", gl: "US" };
 
 function findKey(obj: unknown, key: string, depth = 0): any {
@@ -51,14 +55,59 @@ export function parseNextResponse(json: unknown): MusicTrack | null {
         .map((p) => p.trim())
         .filter(Boolean);
     const artist = parts[0] ?? "";
-    // Só confia no álbum quando o link aponta para uma página de álbum.
-    const albumRun = (item.longBylineText?.runs ?? []).find(
-        (r: any) => r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_ALBUM"
-    );
     if (!title || !artist) return null;
     // Cada artista vem num trecho próprio, separado por trechos " & " / ", ".
-    const mainArtist = runsText(item.longBylineText?.runs)[0]?.split(" • ")[0].trim() || artist;
-    return { videoId, title, artist, mainArtist, album: typeof albumRun?.text === "string" ? albumRun.text.trim() : undefined };
+    const runs = item.longBylineText?.runs;
+    const linked = textsLinkedTo(runs, "ARTIST");
+    const artists = linked.length ? linked : [runsText(runs)[0].split(" • ")[0].trim() || artist];
+    // Só confia no álbum quando o link aponta para uma página de álbum.
+    return { videoId, title, artist, artists, album: textsLinkedTo(runs, "ALBUM")[0] };
+}
+
+/** Trechos cujo link leva a uma página de artista ou de álbum. */
+function textsLinkedTo(runs: unknown, page: "ARTIST" | "ALBUM"): string[] {
+    if (!Array.isArray(runs)) return [];
+    return runs
+        .filter(
+            (r) =>
+                r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig
+                    ?.pageType === `MUSIC_PAGE_TYPE_${page}`
+        )
+        .map((r) => (typeof r.text === "string" ? r.text.trim() : ""))
+        .filter(Boolean);
+}
+
+/** Junta todos os valores de uma chave, em qualquer profundidade. */
+function findAll(obj: unknown, key: string, out: any[] = [], depth = 0): any[] {
+    if (!obj || typeof obj !== "object" || depth > 40) return out;
+    for (const [k, value] of Object.entries(obj)) {
+        if (k === key) out.push(value);
+        else findAll(value, key, out, depth + 1);
+    }
+    return out;
+}
+
+/** Extrai as músicas da resposta do `search` (só as que têm artista e álbum). */
+export function parseSearchResponse(json: unknown): MusicTrack[] {
+    const tracks: MusicTrack[] = [];
+    for (const item of findAll(json, "musicResponsiveListItemRenderer")) {
+        const columns: any[] = (Array.isArray(item?.flexColumns) ? item.flexColumns : []).map(
+            (c: any) => c?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? []
+        );
+        const titleRuns = columns[0];
+        const videoId = item?.playlistItemData?.videoId ?? titleRuns?.[0]?.navigationEndpoint?.watchEndpoint?.videoId;
+        const title = runsText(titleRuns).join("").trim();
+        const details = columns.slice(1).flat();
+        const album = textsLinkedTo(details, "ALBUM")[0];
+        // Artistas sem página própria não têm link: usa o começo da linha ("Artista • Álbum • 3:45").
+        const linked = textsLinkedTo(details, "ARTIST");
+        const first = runsText(details)[0]?.trim();
+        const artists = linked.length ? linked : first && first !== album && !/^song$/i.test(first) ? [first] : [];
+        if (!isVideoId(videoId) || !title || !album || !artists.length) continue;
+        const durationSeconds = runsText(details).map((t) => parseDurationText(t)).find((d) => d !== undefined);
+        tracks.push({ videoId, title, artist: artists.join(", "), artists, album, durationSeconds });
+    }
+    return tracks;
 }
 
 /** Agentes por URL de proxy (cada sessão sticky tem a sua URL). Poucos: os mais antigos são fechados. */
@@ -87,42 +136,64 @@ export function proxyAgentFor(proxy: string | undefined): ProxyAgent | null {
     return agent;
 }
 
-/** Faixa que o YouTube Music tocaria para este ID. Nunca lança: em falha retorna null. */
-export async function musicNext(videoId: string, signal?: AbortSignal): Promise<MusicTrack | null> {
-    if (!config.ytdlp.musicFallback || signal?.aborted) return null;
+type Attempt = { json?: unknown; retry: boolean };
+
+async function post(path: string, body: object, label: string, signal?: AbortSignal): Promise<Attempt> {
     const pool = proxyPool();
     const lease = pool.acquire("ytmusic");
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15_000);
+    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
     const onAbort = () => ctrl.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     const started = Date.now();
     try {
-        const res = await undiciFetch(ENDPOINT, {
+        const res = await undiciFetch(`${API}/${path}?prettyPrint=false`, {
             method: "POST",
             headers: { "Content-Type": "application/json", Origin: "https://music.youtube.com" },
-            body: JSON.stringify({ videoId, isAudioOnly: true, context: { client: CLIENT } }),
+            body: JSON.stringify({ ...body, context: { client: CLIENT } }),
             signal: ctrl.signal,
             dispatcher: proxyAgentFor(lease?.url) ?? undefined,
         });
         if (!res.ok) {
             await res.body?.cancel();
+            // 403/429: o pool troca de IP (sessão), então vale repetir.
+            const blocked = res.status === 429 || res.status === 403;
             pool.report(lease, res.status === 429 ? "ratelimited" : res.status === 403 ? "forbidden" : "fatal");
-            console.warn(`[ytmusic] ${videoId}: HTTP ${res.status}`);
-            return null;
+            console.warn(`[ytmusic] ${label}: HTTP ${res.status}`);
+            return { retry: blocked && pool.canSwap(lease) };
         }
         const json = await res.json();
         pool.report(lease, "ok", Date.now() - started);
-        return parseNextResponse(json);
+        return { json, retry: false };
     } catch (err) {
-        if (!signal?.aborted) {
-            const message = maskSecrets((err as Error).message);
-            pool.report(lease, /proxy|tunnel|407/i.test(message) ? "proxy" : "network");
-            console.warn(`[ytmusic] ${videoId}: ${message}`);
-        }
-        return null;
+        if (signal?.aborted) return { retry: false };
+        const message = maskSecrets((err as Error).message);
+        const proxyFault = /proxy|tunnel|407/i.test(message);
+        pool.report(lease, proxyFault ? "proxy" : "network");
+        console.warn(`[ytmusic] ${label}: ${message}`);
+        return { retry: proxyFault && pool.canSwap(lease) };
     } finally {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
     }
+}
+
+/** Consulta a API, repetindo uma vez se o IP foi bloqueado. Nunca lança: sem resposta, retorna undefined. */
+async function request(path: string, body: object, label: string, signal?: AbortSignal): Promise<unknown> {
+    if (!config.ytdlp.musicFallback || signal?.aborted) return undefined;
+    let attempt = await post(path, body, label, signal);
+    if (attempt.json === undefined && attempt.retry && !signal?.aborted) attempt = await post(path, body, label, signal);
+    return attempt.json;
+}
+
+/** Faixa que o YouTube Music tocaria para este ID. Nunca lança: em falha retorna null. */
+export async function musicNext(videoId: string, signal?: AbortSignal): Promise<MusicTrack | null> {
+    return parseNextResponse(await request("next", { videoId, isAudioOnly: true }, videoId, signal));
+}
+
+/** Busca músicas oficiais. [] = nada encontrado; null = o YouTube Music não respondeu. */
+export async function musicSearch(query: string, signal?: AbortSignal): Promise<MusicTrack[] | null> {
+    const json = await request("search", { query, params: SONGS_FILTER }, "busca", signal);
+    // Só os primeiros: mais abaixo aparecem covers e versões alternativas.
+    return json === undefined ? null : parseSearchResponse(json).slice(0, 5);
 }

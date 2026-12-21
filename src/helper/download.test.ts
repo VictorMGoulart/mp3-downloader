@@ -9,7 +9,6 @@ import {
     durationFilter,
     outputTemplate,
     removePartialFiles,
-    unavailableIdsFrom,
 } from "./youtube.adapter";
 import { removeQuietly, renameWithRetry } from "./fsRetry";
 
@@ -111,18 +110,6 @@ describe("vídeos indisponíveis", () => {
 
     it("403 não é tratado como indisponível", () => {
         expect(classifyYtDlpFailure("ERROR: unable to download video data: HTTP Error 403: Forbidden", 1).unavailable).toBe(false);
-    });
-
-    it("unavailableIdsFrom lê os IDs do stderr do yt-dlp", () => {
-        const stderr = [
-            "WARNING: [youtube] abc: something",
-            "ERROR: [youtube] balV_JgLwVU: Video unavailable",
-            "ERROR: [youtube] VRpptE7F9I0: Video unavailable. This video is not available",
-            "ERROR: [youtube] HydkjjDNTmY: Private video. Sign in if you've been granted access to this video",
-            "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot",
-            "ERROR: [youtube] balV_JgLwVU: Video unavailable",
-        ].join("\n");
-        expect(unavailableIdsFrom(stderr)).toEqual(["balV_JgLwVU", "VRpptE7F9I0", "HydkjjDNTmY"]);
     });
 
     it("applyReplacement troca o vídeo e guarda o ID original", () => {

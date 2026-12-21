@@ -57,6 +57,8 @@ export type TracksAction =
     | { type: "setQuery"; query: string }
     | { type: "setView"; view: ViewFilter }
     | { type: "trackResolved"; id: string; video: Video }
+    /** Buscar de novo as selecionadas que ficaram sem dados oficiais. */
+    | { type: "retryLookup" }
     /** Busca detalhada pedida ao servidor para estas faixas. */
     | { type: "lookupStarted"; ids: string[] }
     /** Pedido encerrado. `interrupted`: cancelado no meio (as faixas foram desmarcadas). */
@@ -355,6 +357,9 @@ export function tracksReducer(state: TracksState, action: TracksAction): TracksS
             }
             return { ...state, videos, selected, edited, originals };
         }
+
+        case "retryLookup":
+            return setSource(state, [...state.selected], "title", "basic");
 
         case "lookupStarted":
             return setSource(state, action.ids, "basic", "pending");

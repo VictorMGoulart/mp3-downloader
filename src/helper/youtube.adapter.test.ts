@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { Video } from "../type/video.type";
 import {
     applySearchResult,
-    applyVideoInfo,
-    chunk,
     formatDuration,
     isMusicVideo,
     parseYtDlpVideo,
@@ -27,32 +25,9 @@ const topic = {
     playlist: 'Rick Astley Never Gonna Give You Up "Provided to YouTube"',
 };
 
-describe("chunk", () => {
-    it("divide em lotes", () => {
-        expect(chunk([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
-        expect(chunk([], 3)).toEqual([]);
-    });
-});
-
 describe("searchQuery", () => {
     it("monta a busca pela versão oficial", () => {
         expect(searchQuery({ author: "A", title: "B" })).toBe('A B "Provided to YouTube"');
-    });
-});
-
-describe("applyVideoInfo", () => {
-    it("aplica metadados do YouTube Music quando existem", () => {
-        const v = clip();
-        expect(applyVideoInfo(v, { ...topic, id: v.id })).toBe(true);
-        expect(v).toMatchObject({ title: "Never Gonna Give You Up", rawAlbum: "Whenever You Need Somebody", metadataSource: "youtube-music" });
-        expect(v.id).toBe("dQw4w9WgXcQ");
-    });
-
-    it("sem metadados, só completa o canal e retorna false", () => {
-        const v = parseYtDlpVideo({ id: "abcdefghijk", title: "Song (Official Video)" })!;
-        expect(applyVideoInfo(v, { id: v.id, channel: "Band - Topic" })).toBe(false);
-        expect(v.rawChannel).toBe("Band - Topic");
-        expect(v.author).toBe("Band");
     });
 });
 

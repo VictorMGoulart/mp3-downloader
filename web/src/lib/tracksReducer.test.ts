@@ -298,6 +298,15 @@ describe("tracksReducer", () => {
             expect(tracksReducer(before, { type: "trackResolved", id: "x", video: makeVideo("x") })).toBe(before);
         });
 
+        it("buscar de novo só devolve à fila as selecionadas sem dados oficiais", () => {
+            const s = run(
+                { type: "loaded", videos: [makeVideo("a", { metadataSource: "title" }), makeVideo("c", { metadataSource: "title" }), makeVideo("d", { metadataSource: "youtube-music" })] },
+                { type: "toggle", id: "c", checked: false },
+                { type: "retryLookup" }
+            );
+            expect(s.videos.map((v) => v.metadataSource)).toEqual(["basic", "title", "youtube-music"]);
+        });
+
         it("busca detalhada: basic → pending → resolvida, inferida ou de volta a basic se interrompida", () => {
             const basic = ["a", "c", "d"].map((id) => makeVideo(id, { metadataSource: "basic" }));
             const s = run(
