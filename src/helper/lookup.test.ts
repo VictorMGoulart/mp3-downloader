@@ -8,7 +8,7 @@ vi.mock("./ytdlp", async (importOriginal) => ({
 }));
 
 import type { Video } from "../type/video.type";
-import { listPlaylist, lookupMetadata } from "./youtube.adapter";
+import { isUsableResolution, listPlaylist, lookupMetadata } from "./youtube.adapter";
 
 const OK = { code: 0, stderr: "", timedOut: false };
 /** Alvos (URLs/buscas) de cada execução do yt-dlp, e as linhas que cada uma devolve. */
@@ -110,5 +110,14 @@ describe("lookupMetadata", () => {
     it("ignora IDs que não foram listados", async () => {
         expect(await lookup(newId())).toEqual({});
         expect(mocks.musicNext).not.toHaveBeenCalled();
+    });
+});
+
+describe("isUsableResolution", () => {
+    it("aproveita dados oficiais antigos e descarta 'pending' e 'não encontrado' de versões anteriores", () => {
+        expect(isUsableResolution({ metadataSource: "youtube-music" })).toBe(true);
+        expect(isUsableResolution({ metadataSource: "pending" })).toBe(false);
+        expect(isUsableResolution({ metadataSource: "title" })).toBe(false);
+        expect(isUsableResolution({ metadataSource: "title", lookup: 2 })).toBe(true);
     });
 });

@@ -123,7 +123,26 @@ type Resolution = Pick<
     | "topicChannel"
     | "replaced"
     | "unavailable"
->;
+> & {
+    /** Busca que gerou a entrada (ver LOOKUP_VERSION). Ausente nas gravadas por versões antigas. */
+    lookup?: number;
+};
+
+/** Aumente ao melhorar a busca: os "não encontrado" de versões anteriores deixam de valer. */
+const LOOKUP_VERSION = 2;
+
+/**
+ * A entrada do cache ainda serve? Dados oficiais sempre; "não encontrado", só da busca atual. Versões
+ * antigas também gravavam "pending" (vídeos indisponíveis), que deixaria a faixa "buscando…" para sempre.
+ */
+export function isUsableResolution(r: Pick<Resolution, "metadataSource" | "lookup">): boolean {
+    return r.metadataSource === "youtube-music" || (r.metadataSource === "title" && r.lookup === LOOKUP_VERSION);
+}
+
+function cachedResolution(id: string): Resolution | undefined {
+    const cached = metadataCache.get(id);
+    return cached && isUsableResolution(cached) ? cached : undefined;
+}
 
 const metadataCache = new TtlCache<Resolution>(
     config.ytdlp.metadataCacheSize,
@@ -144,7 +163,7 @@ export function flushMetadataCache(): void {
 function snapshot(v: Video): Resolution {
     const { id, url, author, title, rawAlbum, rawChannel, rawArtist, rawTrack, metadataSource, duration } = v;
     const { isTopic, originalId, originalUrl, topicChannel, replaced, unavailable } = v;
-    return { id, url, author, title, rawAlbum, rawChannel, rawArtist, rawTrack, metadataSource, duration, isTopic, originalId, originalUrl, topicChannel, replaced, unavailable };
+    return { id, url, author, title, rawAlbum, rawChannel, rawArtist, rawTrack, metadataSource, duration, isTopic, originalId, originalUrl, topicChannel, replaced, unavailable, lookup: LOOKUP_VERSION };
 }
 
 /** Aplica a resposta leve do YouTube Music. Só serve se for o mesmo vídeo e trouxer o álbum (faixa oficial). */
@@ -436,8 +455,11 @@ export async function listPlaylist(url: string, signal?: AbortSignal): Promise<V
     for (const v of videos) {
         if (v.metadataSource === "youtube-music") continue;
         const listed = { ...v, rawJson: undefined };
-        const cached = metadataCache.get(v.id);
-        if (cached) Object.assign(v, cached);
+        const cached = cachedResolution(v.id);
+        if (cached) {
+            const { lookup: _lookup, ...fields } = cached;
+            Object.assign(v, fields);
+        }
         else if (isListingComplete(v)) v.metadataSource = "youtube-music";
         else if (lookupEnabled()) v.metadataSource = "basic";
         // Inclui as já buscadas sem sucesso: o usuário pode pedir de novo.
@@ -480,10 +502,12 @@ export async function lookupMetadata(ids: string[], onResolved: OnResolved, sign
     for (const id of new Set(ids)) {
         const listed = listedVideos.get(id);
         if (!listed) continue;
-        const cached = metadataCache.get(id);
+        const cached = cachedResolution(id);
         // "Não encontrado" em cache não conta: se pediram de novo, busca de novo.
-        if (cached?.metadataSource === "youtube-music") onResolved(id, { ...listed, ...cached });
-        else videos.push({ ...listed });
+        if (cached?.metadataSource === "youtube-music") {
+            const { lookup: _lookup, ...fields } = cached;
+            onResolved(id, { ...listed, ...fields });
+        } else videos.push({ ...listed });
     }
     await enrichVideos(videos, onResolved, signal);
 }
