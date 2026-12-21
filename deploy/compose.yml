@@ -44,7 +44,12 @@ services:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
     depends_on: [bgutil]
-    networks: [apps-net, pot]
+    # A saída para a internet vai pela rede "pot" (gw_priority), cuja bridge tem nome fixo:
+    # assim a VM bloqueia o metadata da EC2 só para o mp3 (o BTC continua usando a role da VM).
+    networks:
+      apps-net: {}
+      pot:
+        gw_priority: 1
 
   # Gera PO tokens para o yt-dlp (reduz "Sign in to confirm you're not a bot" e 403).
   # Sem "ports" e numa rede só dele com o mp3-app (o BTC e o cloudflared não o alcançam).
@@ -62,8 +67,14 @@ services:
     networks: [pot]
 
 networks:
-  # Rede privada mp3-app <-> bgutil.
-  pot: {}
+  # Rede privada mp3-app <-> bgutil, e também a saída do mp3 para a internet.
+  # Bridge com nome fixo (br-mp3pot): o /usr/local/sbin/mp3-imds-block da VM descarta nela
+  # o tráfego para 169.254.169.254. O nome da rede mudou (mp3-pot) para o Compose criá-la
+  # de novo com essa opção, em vez de reaproveitar a mp3_pot antiga.
+  pot:
+    name: mp3-pot
+    driver_opts:
+      com.docker.network.bridge.name: br-mp3pot
   # Rede compartilhada com o cloudflared (já criada no deploy do BTC).
   apps-net:
     external: true
