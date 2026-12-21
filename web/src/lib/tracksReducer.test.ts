@@ -298,13 +298,21 @@ describe("tracksReducer", () => {
             expect(tracksReducer(before, { type: "trackResolved", id: "x", video: makeVideo("x") })).toBe(before);
         });
 
-        it("metadataFinished marca o que ficou pendente como inferido", () => {
+        it("busca detalhada: basic → pending → resolvida, inferida ou de volta a basic se interrompida", () => {
+            const basic = ["a", "c", "d"].map((id) => makeVideo(id, { metadataSource: "basic" }));
             const s = run(
-                { type: "loaded", videos: pending },
-                { type: "trackResolved", id: "a", video: makeVideo("a", { metadataSource: "youtube-music" }) },
-                { type: "metadataFinished" }
+                { type: "loaded", videos: basic },
+                { type: "lookupStarted", ids: ["a", "c"] },
+                { type: "trackResolved", id: "a", video: makeVideo("a", { metadataSource: "youtube-music" }) }
             );
-            expect(s.videos.map((v) => v.metadataSource)).toEqual(["youtube-music", "title"]);
+            const sources = (x: TracksState) => x.videos.map((v) => v.metadataSource);
+            expect(sources(s)).toEqual(["youtube-music", "pending", "basic"]);
+            expect(sources(tracksReducer(s, { type: "lookupEnded", ids: ["a", "c"] }))).toEqual(["youtube-music", "title", "basic"]);
+            expect(sources(tracksReducer(s, { type: "lookupEnded", ids: ["a", "c"], interrupted: true }))).toEqual([
+                "youtube-music",
+                "basic",
+                "basic",
+            ]);
         });
     });
 

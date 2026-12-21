@@ -26,8 +26,18 @@ describe("parseNextResponse", () => {
             videoId: "Smmua48ORw4",
             title: "Where Are We Now?",
             artist: "American Football",
+            mainArtist: "American Football",
             album: "American Football (LP2)",
         });
+    });
+
+    it("separa o artista principal dos demais", () => {
+        const json = response({
+            videoId: "Smmua48ORw4",
+            title: { runs: [{ text: "T" }] },
+            longBylineText: { runs: [{ text: "Simon & Garfunkel" }, { text: " & " }, { text: "B" }, { text: " • " }, albumRun("Alb")] },
+        });
+        expect(parseNextResponse(json)).toMatchObject({ artist: "Simon & Garfunkel & B", mainArtist: "Simon & Garfunkel" });
     });
 
     it("sem link de álbum, não inventa álbum (vídeo comum: canal • views)", () => {

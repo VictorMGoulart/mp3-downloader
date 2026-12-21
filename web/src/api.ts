@@ -56,22 +56,20 @@ export type PlaylistMessage =
     | { type: "done" }
     | { type: "error"; error: string };
 
-export type PlaylistHandlers = {
-    onList: (videos: Video[], pending: number, title?: string) => void;
-    onTrack: (id: string, video: Video) => void;
-};
-
-/**
- * Busca a playlist em stream: a lista chega primeiro (rápido) e os metadados de cada faixa
- * chegam depois, um a um. Resolve quando o servidor termina. Aceita AbortSignal para cancelar.
- */
-export async function streamPlaylist(url: string, handlers: PlaylistHandlers, signal?: AbortSignal): Promise<void> {
+/** POST com resposta NDJSON: chama `onMessage` a cada linha. Cancelado pelo `signal`, resolve sem erro. */
+async function streamNdjson(
+    url: string,
+    body: unknown,
+    onMessage: (msg: PlaylistMessage) => void,
+    errors: { failed: string; interrupted: () => string },
+    signal?: AbortSignal
+): Promise<void> {
     let response: Response;
     try {
-        response = await fetch("/api/playlist", {
+        response = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
-            body: JSON.stringify({ url }),
+            body: JSON.stringify(body),
             signal,
         });
     } catch (err) {
@@ -86,13 +84,12 @@ export async function streamPlaylist(url: string, handlers: PlaylistHandlers, si
         } catch {
             // sem JSON
         }
-        throw new ApiError(data?.error || "Falha ao buscar a playlist.", response.status, retryAfterOf(response));
+        throw new ApiError(data?.error || errors.failed, response.status, retryAfterOf(response));
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let gotList = false;
 
     const handle = (line: string) => {
         if (!line.trim()) return;
@@ -102,11 +99,8 @@ export async function streamPlaylist(url: string, handlers: PlaylistHandlers, si
         } catch {
             return;
         }
-        if (msg.type === "list") {
-            gotList = true;
-            handlers.onList(msg.videos, msg.pending, typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : undefined);
-        } else if (msg.type === "track") handlers.onTrack(msg.id, msg.video);
-        else if (msg.type === "error") throw new ApiError(msg.error, 200);
+        if (msg.type === "error") throw new ApiError(msg.error, 200);
+        onMessage(msg);
     };
 
     try {
@@ -122,8 +116,51 @@ export async function streamPlaylist(url: string, handlers: PlaylistHandlers, si
     } catch (err) {
         if (signal?.aborted) return;
         if (err instanceof ApiError) throw err;
-        throw new ApiError(gotList ? "A conexão caiu enquanto buscava os metadados." : "Falha ao buscar a playlist.", 0);
+        throw new ApiError(errors.interrupted(), 0);
     }
+}
+
+export type PlaylistHandlers = {
+    onList: (videos: Video[], pending: number, title?: string) => void;
+    onTrack: (id: string, video: Video) => void;
+};
+
+/** Lista a playlist com os dados da busca rápida. Aceita AbortSignal para cancelar. */
+export async function streamPlaylist(url: string, handlers: PlaylistHandlers, signal?: AbortSignal): Promise<void> {
+    let gotList = false;
+    await streamNdjson(
+        "/api/playlist",
+        { url },
+        (msg) => {
+            if (msg.type === "list") {
+                gotList = true;
+                handlers.onList(msg.videos, msg.pending, typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : undefined);
+            } else if (msg.type === "track") handlers.onTrack(msg.id, msg.video);
+        },
+        {
+            failed: "Falha ao buscar a playlist.",
+            interrupted: () => (gotList ? "A conexão caiu enquanto buscava os metadados." : "Falha ao buscar a playlist."),
+        },
+        signal
+    );
+}
+
+/** Busca detalhada das faixas informadas; `onTrack` recebe cada uma assim que fica pronta. */
+export function fetchMetadata(
+    ids: string[],
+    onTrack: (id: string, video: Video) => void,
+    signal?: AbortSignal
+): Promise<void> {
+    const failed = "Falha ao buscar os metadados.";
+    return streamNdjson(
+        "/api/metadata",
+        { ids },
+        (msg) => {
+            if (msg.type === "track") onTrack(msg.id, msg.video);
+        },
+        { failed, interrupted: () => failed },
+        signal
+    );
 }
 
 export type DownloadRequestVideo = Pick<Video, "id" | "url" | "title" | "author" | "rawAlbum">;

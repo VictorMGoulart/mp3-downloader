@@ -7,6 +7,7 @@ import {
     cleanAlbum,
     cleanTrackTitle,
     isSameTrack,
+    mainArtistFromText,
     metadataFromTitle,
     metadataFromYtDlp,
 } from "./metadata";
@@ -16,7 +17,7 @@ import { fileSize, logStage } from "./log";
 import { metrics } from "./metrics";
 import { renameWithRetry, removeQuietly } from "./fsRetry";
 import { writeTags } from "./tags";
-import { musicNext } from "./ytmusic";
+import { type MusicTrack, musicNext } from "./ytmusic";
 import { isVideoId } from "./validation";
 import { type Lease, proxyPool } from "./proxyPool";
 import { PublicError, maskUrlCredentials } from "./security";
@@ -168,6 +169,18 @@ export function applyVideoInfo(v: Video, info: any): boolean {
     }
     v.rawAlbum ??= fallbackAlbum(info ?? {});
     return false;
+}
+
+/** Aplica a resposta leve do YouTube Music. Só serve se for o mesmo vídeo e trouxer o álbum (faixa oficial). */
+export function applyMusicTrack(v: Video, music: MusicTrack): boolean {
+    if (music.videoId !== v.id || !music.album) return false;
+    Object.assign(v, {
+        author: music.mainArtist,
+        title: cleanTrackTitle(music.title),
+        rawAlbum: cleanAlbum(music.album),
+        metadataSource: "youtube-music",
+    });
+    return true;
 }
 
 /**
@@ -342,11 +355,17 @@ async function streamInfos(targets: string[], onInfo: (info: any) => void, signa
 
 export type OnResolved = (originalId: string, video: Video) => void;
 
+/** Consultas leves ao YouTube Music em paralelo, por lote. */
+const MUSIC_LOOKUP_CONCURRENCY = 5;
+/** Sem resposta nesta quantidade de consultas do lote, desiste delas (o YouTube Music está fora ou bloqueando). */
+const MUSIC_LOOKUP_MAX_FAILURES = 3;
+
 /**
- * Resolve um lote de faixas:
- * 1. metadados dos próprios vídeos (faixas do YouTube Music já os têm);
- * 2. para as que não têm, busca a versão oficial ("Provided to YouTube") — também em lote;
- * 3. o resto fica com o que foi inferido do título.
+ * Resolve um lote de faixas, da consulta mais barata para a mais cara (o proxy é cobrado por GB):
+ * 1. YouTube Music: uma requisição pequena por faixa, sem yt-dlp — resolve as faixas oficiais;
+ * 2. só se ele não respondeu pela faixa: metadados do próprio vídeo, pelo yt-dlp;
+ * 3. para as que continuam sem metadados, busca a versão oficial ("Provided to YouTube") em lote;
+ * 4. o resto fica com o que foi inferido do título.
  */
 async function resolveChunk(chunk: Video[], onResolved: OnResolved, signal?: AbortSignal): Promise<void> {
     const done = new Set<Video>();
@@ -357,10 +376,29 @@ async function resolveChunk(chunk: Video[], onResolved: OnResolved, signal?: Abo
         onResolved(originalId, v);
     };
 
-    const byId = new Map(chunk.map((v) => [v.id, v]));
+    // Vídeos que o YouTube Music conhece mas sem álbum (clipes, envios de usuários): a página do vídeo
+    // dificilmente teria mais dados, então vão direto para a busca pela versão oficial.
+    const known = new Set<Video>();
+    let failures = 0;
+    if (config.ytdlp.musicFallback) {
+        const startedAt = Date.now();
+        await mapConcurrent(chunk, MUSIC_LOOKUP_CONCURRENCY, async (v) => {
+            if (signal?.aborted || failures >= MUSIC_LOOKUP_MAX_FAILURES) return;
+            const music = await musicNext(v.id, signal);
+            if (signal?.aborted) return;
+            if (!music) failures++;
+            else if (applyMusicTrack(v, music)) finish(v, v.id);
+            else if (music.videoId === v.id) known.add(v);
+        });
+        if (signal?.aborted) return;
+        logStage({ stage: "metadata_music", durationMs: Date.now() - startedAt, ok: failures === 0, items: done.size });
+    }
+
+    const unknown = chunk.filter((v) => !done.has(v) && !known.has(v));
+    const byId = new Map(unknown.map((v) => [v.id, v]));
     const received = new Set<string>();
     const infos = await streamInfos(
-        chunk.map((v) => v.url),
+        unknown.map((v) => v.url),
         (info) => {
             const v = byId.get(info?.id);
             if (v) received.add(v.id);
@@ -373,7 +411,7 @@ async function resolveChunk(chunk: Video[], onResolved: OnResolved, signal?: Abo
     // Vídeos que o YouTube diz estar indisponíveis: troca pelo equivalente do YouTube Music.
     const unavailableIds = new Set(unavailableIdsFrom(infos?.stderr ?? ""));
     await Promise.all(
-        chunk
+        unknown
             .filter((v) => !received.has(v.id) && unavailableIds.has(v.id))
             .map(async (v) => {
                 const originalId = v.id;
@@ -424,7 +462,20 @@ export function chunk<T>(items: T[], size: number): T[][] {
     return out;
 }
 
-/** Lista rápida da playlist (sem metadados). Aplica o cache e marca o resto como "pending". */
+/**
+ * Faixas listadas recentemente que ainda não têm metadados completos. A busca detalhada só aceita IDs
+ * daqui: os nomes usados nela vêm do YouTube (não do navegador, que poderia envenenar o cache de todos)
+ * e ninguém gasta o proxy consultando vídeos avulsos.
+ */
+const listedVideos = new TtlCache<Video>(20_000, 6 * 3_600_000);
+
+/** Álbum oficial: a própria listagem já traz artista (canal), faixa e álbum — nada a buscar. */
+export function isListingComplete(v: Video): boolean {
+    const artist = mainArtistFromText(v.rawChannel);
+    return Boolean(v.rawAlbum && v.rawChannel && v.author === artist && !/^(?:release|various artists)$/i.test(artist));
+}
+
+/** Lista rápida da playlist. Aplica o cache e marca como "basic" o que ainda tem dados a buscar. */
 export async function listPlaylist(url: string, signal?: AbortSignal): Promise<Video[]> {
     const videos: Video[] = [];
     const seen = new Set<string>();
@@ -480,20 +531,40 @@ export async function listPlaylist(url: string, signal?: AbortSignal): Promise<V
         if (v.metadataSource === "youtube-music") continue;
         const cached = metadataCache.get(v.id);
         if (cached) Object.assign(v, cached);
-        else if (config.ytdlp.topicLookup) v.metadataSource = "pending";
+        else if (isListingComplete(v)) v.metadataSource = "youtube-music";
+        else if (config.ytdlp.topicLookup) {
+            v.metadataSource = "basic";
+            listedVideos.set(v.id, { ...v, rawJson: undefined });
+        }
     }
     return videos;
 }
 
 /**
- * Busca os metadados das faixas "pending", em lotes paralelos e na ordem da playlist.
+ * Busca os metadados das faixas "basic", em lotes paralelos e na ordem da playlist.
  * `onResolved` é chamado assim que cada faixa fica pronta (com o ID original, pois o ID pode mudar).
  */
 export async function enrichPlaylist(videos: Video[], onResolved: OnResolved, signal?: AbortSignal): Promise<void> {
-    const pending = videos.filter((v) => v.metadataSource === "pending");
+    const pending = videos.filter((v) => v.metadataSource === "basic");
     await mapConcurrent(chunk(pending, config.ytdlp.metadataBatchSize), config.ytdlp.topicLookupConcurrency, (c) =>
         resolveChunk(c, onResolved, signal)
     );
+}
+
+/**
+ * Busca detalhada das faixas pedidas (as selecionadas), pelo ID que tinham na listagem.
+ * IDs que não foram listados há pouco são ignorados.
+ */
+export async function lookupMetadata(ids: string[], onResolved: OnResolved, signal?: AbortSignal): Promise<void> {
+    const videos: Video[] = [];
+    for (const id of new Set(ids)) {
+        const listed = listedVideos.get(id);
+        if (!listed) continue;
+        const cached = metadataCache.get(id);
+        if (cached) onResolved(id, { ...listed, ...cached });
+        else videos.push({ ...listed });
+    }
+    await enrichPlaylist(videos, onResolved, signal);
 }
 
 /** Lista + metadados de uma vez (usado pela CLI). */

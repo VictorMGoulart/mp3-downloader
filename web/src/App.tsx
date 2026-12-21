@@ -16,6 +16,7 @@ import { UI_TEXT, toUiError, uiErrorText } from "./lib/errors";
 import { clearJob, loadJob, saveJob, type JobVideo } from "./lib/jobSession";
 import { applyTheme, loadTheme, nextTheme, saveTheme, THEME_LABEL, type ThemePref } from "./lib/theme";
 import { useIsTouch } from "./hooks/useMediaQuery";
+import { useMetadataLookup } from "./hooks/useMetadataLookup";
 import {
     BULK_FIELDS,
     hasSavedEdits,
@@ -24,6 +25,7 @@ import {
     snapshotTracks,
     rangeBetween,
     isDownloadedIn,
+    needsLookup,
     similarIn,
     selectedVideos,
     tracksReducer,
@@ -188,9 +190,11 @@ export function App() {
     const historyCount = Object.keys(state.history).length;
     const jobRunning = isJobRunning(job);
 
-    const pendingCount = useMemo(
-        () => state.videos.filter((v) => v.metadataSource === "pending").length,
-        [state.videos]
+    const cancelLookups = useMetadataLookup(state, dispatch);
+    /** Selecionadas que ainda esperam a busca detalhada: só elas seguram o download. */
+    const waitingCount = useMemo(
+        () => state.videos.filter((v) => state.selected.has(v.id) && needsLookup(v)).length,
+        [state.videos, state.selected]
     );
 
     // --- Título da aba e anúncios para leitor de tela ---
@@ -232,7 +236,7 @@ export function App() {
     }, [job]);
 
     // --- Playlist ---
-    // A lista aparece assim que o servidor a envia; os metadados chegam faixa a faixa em seguida.
+    // A lista aparece com os dados da busca rápida; useMetadataLookup completa só as faixas selecionadas.
     const loadPlaylist = async (url: string) => {
         if (jobRunning) {
             toast(UI_TEXT.waitCurrentJob, "error");
@@ -250,6 +254,7 @@ export function App() {
                 {
                     onList: (videos, _pending, title) => {
                         selectionAnchor.current = null;
+                        cancelLookups();
                         dispatch({ type: "loaded", videos });
                         setFailedIds([]);
                         setPlaylistTitle(title);
@@ -266,7 +271,6 @@ export function App() {
             if (playlistAbort.current === controller) {
                 playlistAbort.current = null;
                 setLoading(false);
-                if (!controller.signal.aborted) dispatch({ type: "metadataFinished" });
             }
         }
     };
@@ -275,7 +279,6 @@ export function App() {
         playlistAbort.current?.abort();
         playlistAbort.current = null;
         setLoading(false);
-        dispatch({ type: "metadataFinished" });
     };
 
     // --- Row callbacks (estáveis para o memo de TrackRow) ---
@@ -457,7 +460,7 @@ export function App() {
     });
 
     const download = (zipName: string | undefined) => {
-        if (pendingCount > 0) return;
+        if (waitingCount > 0) return;
         void runJob(selectedVideos(state).map(toJobVideo), zipName);
     };
 
@@ -607,10 +610,10 @@ export function App() {
                                 {counts.new} {pluralWord(counts.new, { one: "nova", other: "novas" })} · {counts.downloaded}{" "}
                                 {pluralWord(counts.downloaded, { one: "baixada", other: "baixadas" })}
                             </span>
-                            {pendingCount > 0 && (
+                            {waitingCount > 0 && (
                                 <span className="metadata-progress">
                                     <span className="spinner" aria-hidden />
-                                    Buscando metadados · {counts.all - pendingCount} de {counts.all}
+                                    Buscando dados das selecionadas · {state.selected.size - waitingCount} de {state.selected.size}
                                 </span>
                             )}
                         </div>
@@ -690,7 +693,7 @@ export function App() {
                 <DownloadBar
                     selectedCount={state.selected.size}
                     defaultZipName={playlistTitle}
-                    waitingMessage={pendingCount > 0 ? "Aguardando metadados…" : undefined}
+                    waitingMessage={waitingCount > 0 ? "Aguardando metadados…" : undefined}
                     readyZip={readyZip ?? undefined}
                     onRedownload={redownloadZip}
                     onDownload={download}

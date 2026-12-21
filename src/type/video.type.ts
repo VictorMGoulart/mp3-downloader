@@ -9,8 +9,11 @@ export type Video = {
     rawArtist?: string;
     rawTrack?: string;
     rawAlbum?: string;
-    /** "youtube-music": metadados oficiais · "title": inferido do título (conferir) · "pending": ainda buscando. */
-    metadataSource?: "youtube-music" | "title" | "pending";
+    /**
+     * "youtube-music": metadados oficiais · "title": inferido do título (conferir) ·
+     * "basic": só o que veio na listagem (busca detalhada ainda não feita) · "pending": busca detalhada em andamento.
+     */
+    metadataSource?: "youtube-music" | "title" | "basic" | "pending";
     duration?: string;
     thumbnail?: string;
     rawJson?: any;

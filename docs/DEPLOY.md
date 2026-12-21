@@ -119,7 +119,7 @@ Em casa o yt-dlp funciona, mas em servidor de nuvem o YouTube costuma bloquear c
    Os cookies expiram; quando voltar o erro de bot, exporte de novo.
 4. **PO token.** O `deploy/compose.yml` sobe o serviço `bgutil` (gera PO tokens automaticamente) e a imagem já traz o plugin; nada a configurar. Fora do compose, defina `YTDLP_POT_PROVIDER_URL` ou, em último caso, um token manual em `YTDLP_PO_TOKEN` ([guia do yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide)).
 5. **Proxy.** IPs de datacenter (AWS, GCP, Azure) são os mais bloqueados. Veja a seção [Proxy](#proxy) abaixo.
-6. **Reduza o volume.** `YTDLP_TOPIC_LOOKUP=false` elimina uma busca por faixa ao listar; `YTDLP_SLEEP_BETWEEN_MS=2000` espaça os downloads; `YTDLP_EXTRA_ARGS=--sleep-requests 1` espaça as requisições.
+6. **Reduza o volume.** `YTDLP_TOPIC_LOOKUP=false` elimina a busca detalhada das faixas selecionadas; `YTDLP_SLEEP_BETWEEN_MS=2000` espaça os downloads; `YTDLP_EXTRA_ARGS=--sleep-requests 1` espaça as requisições.
 
 Fora de produção, o `GET /api/status` mostra a versão do yt-dlp e se há cookies configurados (em produção esses campos são omitidos; use `docker exec mp3-app yt-dlp --version`). O estado dos proxies aparece sempre (em produção, só contagens). O frontend exibe uma mensagem clara quando o YouTube bloqueia.
 
@@ -206,6 +206,7 @@ Os padrões em produção já limitam abuso:
 | Variável | Produção | O que faz |
 | --- | --- | --- |
 | `RATE_LIMIT_MAX` | 20 / 15 min | Buscas e downloads por IP (IPv6 agrupado por /64) |
+| (derivado) | 10 × `RATE_LIMIT_MAX` | Pedidos de busca detalhada (`/api/metadata`, até 25 faixas já listadas cada) por IP |
 | `DAILY_TRACK_QUOTA_PER_IP` | 300 | Faixas por IP a cada 24 h (protege o saldo do proxy) |
 | `MAX_VIDEO_DURATION_SECONDS` | 1200 | Recusa faixas acima de 20 min (mixes de horas) |
 | `MAX_TRACKS_PER_JOB` / `MAX_PLAYLIST_ITEMS` | 200 / 500 (no `.env` de produção) | Tamanho de um download / de uma playlist |

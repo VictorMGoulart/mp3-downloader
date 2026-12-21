@@ -200,6 +200,10 @@ const ARTIST_TITLE_RE = /^([^-–—]{1,60}?)(?:\s+[-–—]\s*|\s*[-–—]\s+|
 
 /** Último recurso: interpreta "Artista - Título (Official Video)" ou usa o canal como artista. */
 export function metadataFromTitle(rawTitle: string, channel: string): TrackMetadata {
+    // Canal "Artista - Topic": o título é só o nome da faixa ("Song - 2011 Remaster" não é "Artista - Título").
+    if (/\S\s*-\s*Topic$/i.test(channel) && !/^(?:release|various artists)\s*-/i.test(channel)) {
+        return { author: mainArtistFromText(channel), title: cleanTrackTitle(rawTitle) };
+    }
     const m = (rawTitle || "").match(ARTIST_TITLE_RE);
     if (m) return { author: mainArtistFromText(m[1]), title: cleanTrackTitle(m[2]) };
     return { author: mainArtistFromText(channel), title: cleanTrackTitle(rawTitle) };

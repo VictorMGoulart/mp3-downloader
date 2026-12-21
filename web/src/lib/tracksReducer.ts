@@ -57,7 +57,10 @@ export type TracksAction =
     | { type: "setQuery"; query: string }
     | { type: "setView"; view: ViewFilter }
     | { type: "trackResolved"; id: string; video: Video }
-    | { type: "metadataFinished" };
+    /** Busca detalhada pedida ao servidor para estas faixas. */
+    | { type: "lookupStarted"; ids: string[] }
+    /** Pedido encerrado. `interrupted`: cancelado no meio (as faixas foram desmarcadas). */
+    | { type: "lookupEnded"; ids: string[]; interrupted?: boolean };
 
 /** Estado de faixas antes de uma edição — para "Desfazer". */
 export type TrackSnapshot = {
@@ -127,6 +130,16 @@ export const similarIn = (history: History) => indexHistory(history).similar;
 
 export function visibleTracks(state: TracksState): Video[] {
     return filterTracks(state.videos, state.query, state.view, isDownloadedIn(state.history));
+}
+
+/** Falta a busca detalhada (ainda não pedida ou em andamento). */
+export const needsLookup = (v: Video) => v.metadataSource === "basic" || v.metadataSource === "pending";
+
+function setSource(state: TracksState, ids: string[], from: Video["metadataSource"], to: Video["metadataSource"]): TracksState {
+    const targets = new Set(ids);
+    const affected = (v: Video) => v.metadataSource === from && targets.has(v.id);
+    if (!state.videos.some(affected)) return state;
+    return { ...state, videos: state.videos.map((v) => (affected(v) ? { ...v, metadataSource: to } : v)) };
 }
 
 export function selectedVideos(state: TracksState): Video[] {
@@ -343,16 +356,12 @@ export function tracksReducer(state: TracksState, action: TracksAction): TracksS
             return { ...state, videos, selected, edited, originals };
         }
 
-        case "metadataFinished":
-            // O que não chegou (conexão caiu, cancelado) fica com o que foi inferido do título.
-            return state.videos.some((v) => v.metadataSource === "pending")
-                ? {
-                      ...state,
-                      videos: state.videos.map((v) =>
-                          v.metadataSource === "pending" ? { ...v, metadataSource: "title" } : v
-                      ),
-                  }
-                : state;
+        case "lookupStarted":
+            return setSource(state, action.ids, "basic", "pending");
+
+        case "lookupEnded":
+            // Interrompida: volta a "basic" e pode ser pedida de novo. Senão, o que não chegou fica com o inferido do título.
+            return setSource(state, action.ids, "pending", action.interrupted ? "basic" : "title");
 
         case "markDownloaded": {
             const ids = new Set(action.ids);
