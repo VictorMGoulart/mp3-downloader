@@ -15,6 +15,8 @@ export type MusicTrack = {
     videoId: string;
     title: string;
     artist: string;
+    /** Só o primeiro artista ("A" em "A & B"; "Simon & Garfunkel" é um artista só e fica inteiro). */
+    mainArtist: string;
     album?: string;
 };
 
@@ -54,7 +56,9 @@ export function parseNextResponse(json: unknown): MusicTrack | null {
         (r: any) => r?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === "MUSIC_PAGE_TYPE_ALBUM"
     );
     if (!title || !artist) return null;
-    return { videoId, title, artist, album: typeof albumRun?.text === "string" ? albumRun.text.trim() : undefined };
+    // Cada artista vem num trecho próprio, separado por trechos " & " / ", ".
+    const mainArtist = runsText(item.longBylineText?.runs)[0]?.split(" • ")[0].trim() || artist;
+    return { videoId, title, artist, mainArtist, album: typeof albumRun?.text === "string" ? albumRun.text.trim() : undefined };
 }
 
 /** Agentes por URL de proxy (cada sessão sticky tem a sua URL). Poucos: os mais antigos são fechados. */

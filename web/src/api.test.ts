@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, discardDownload, isZipAvailable, startDownload, streamPlaylist, subscribeProgress } from "./api";
+import { ApiError, discardDownload, fetchMetadata, isZipAvailable, startDownload, streamPlaylist, subscribeProgress } from "./api";
 import { makeVideo } from "./test/fixtures";
 
 function mockFetch(status: number, body: unknown) {
@@ -89,6 +89,17 @@ describe("streamPlaylist", () => {
         controller.abort();
         vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new DOMException("aborted", "AbortError")));
         await expect(streamPlaylist("u", { onList: vi.fn(), onTrack: vi.fn() }, controller.signal)).resolves.toBeUndefined();
+    });
+});
+
+describe("fetchMetadata", () => {
+    it("envia os IDs e entrega cada faixa", async () => {
+        const fn = mockStream([JSON.stringify({ type: "track", id: "a", video: makeVideo("a") }) + '\n{"type":"done"}\n']);
+        const onTrack = vi.fn();
+        await fetchMetadata(["a"], onTrack);
+        expect(fn.mock.calls[0][0]).toBe("/api/metadata");
+        expect(JSON.parse(fn.mock.calls[0][1].body)).toEqual({ ids: ["a"] });
+        expect(onTrack).toHaveBeenCalledWith("a", expect.objectContaining({ id: "a" }));
     });
 });
 

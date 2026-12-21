@@ -2,10 +2,10 @@
  * Métricas agregadas em memória, expostas em GET /metrics no formato texto do Prometheus.
  * Só contadores e somas — nada de IDs, URLs, IPs ou títulos.
  */
-export type Stage = "list" | "metadata_batch" | "download" | "tags" | "zip";
+export type Stage = "list" | "metadata_music" | "metadata_batch" | "download" | "tags" | "zip";
 export type TrackKind = "download" | "metadata";
 
-const STAGES: Stage[] = ["list", "metadata_batch", "download", "tags", "zip"];
+const STAGES: Stage[] = ["list", "metadata_music", "metadata_batch", "download", "tags", "zip"];
 const KINDS: TrackKind[] = ["download", "metadata"];
 
 type StageStats = { sumMs: number; count: number; failed: number };

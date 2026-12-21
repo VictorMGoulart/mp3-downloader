@@ -97,6 +97,18 @@ export function parseDurationText(value: unknown): number | undefined {
         .reduce((acc, part) => acc * 60 + Number(part), 0);
 }
 
+/** Faixas por pedido de busca detalhada (o navegador divide a seleção em lotes). */
+export const MAX_METADATA_IDS = 25;
+
+/** Valida os IDs do /api/metadata. */
+export function parseMetadataRequest(body: unknown): string[] {
+    const { ids } = (body ?? {}) as { ids?: unknown };
+    if (!Array.isArray(ids) || ids.length === 0) throw new ValidationError("Nenhuma música informada.");
+    if (ids.length > MAX_METADATA_IDS) throw new ValidationError(`Máximo de ${MAX_METADATA_IDS} músicas por busca.`);
+    if (!ids.every(isVideoId)) throw new ValidationError("Lista contém um ID de vídeo inválido.");
+    return [...new Set(ids)];
+}
+
 export type DownloadItem = {
     id: string;
     url: string;

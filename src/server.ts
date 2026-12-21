@@ -4,7 +4,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { config } from "./config";
-import { DownloadError, downloadMP3, durationLimitMessage, enrichPlaylist, findReplacement, listPlaylist, removePartialFiles } from "./helper/youtube.adapter";
+import { DownloadError, downloadMP3, durationLimitMessage, findReplacement, listPlaylist, lookupMetadata, removePartialFiles } from "./helper/youtube.adapter";
 import { flushMetadataCache } from "./helper/youtube.adapter";
 import { zipFolder } from "./helper/zipper";
 import { JobQueue, TrackTimeEstimator, estimateRetryAfter } from "./helper/jobQueue";
@@ -14,7 +14,7 @@ import { metrics } from "./helper/metrics";
 import { removeQuietly } from "./helper/fsRetry";
 import { clientIp, createConnectionCounter, createDailyQuota, createRateLimiter, ipBucket } from "./helper/rateLimit";
 import { PublicError, maskUrlCredentials, securityHeaders, verifyTurnstile } from "./helper/security";
-import { DownloadItem, ValidationError, parseDownloadRequest, parseYoutubeUrl, safeFilename } from "./helper/validation";
+import { DownloadItem, ValidationError, parseDownloadRequest, parseMetadataRequest, parseYoutubeUrl, safeFilename } from "./helper/validation";
 import { type YtDlpErrorKind, getCookiesFile, getYtDlpVersion } from "./helper/ytdlp";
 import { proxyPool } from "./helper/proxyPool";
 import { nextRetryStep } from "./helper/retryPolicy";
@@ -44,6 +44,13 @@ app.use(
 
 const limiter = createRateLimiter(
     config.limits.rateLimitPerWindow,
+    config.limits.rateLimitWindowMinutes * 60_000,
+    Date.now,
+    (req) => ipBucket(clientIp(req, config.server.clientIpHeader))
+);
+/** A busca detalhada é feita em vários pedidos pequenos (até 25 faixas): tem um limite próprio, mais folgado. */
+const metadataLimiter = createRateLimiter(
+    config.limits.rateLimitPerWindow * 10,
     config.limits.rateLimitWindowMinutes * 60_000,
     Date.now,
     (req) => ipBucket(clientIp(req, config.server.clientIpHeader))
@@ -455,47 +462,72 @@ async function runQueue(job: JobData) {
 }
 
 // ---------- Rotas ----------
-/**
- * Lista a playlist em stream (NDJSON, uma mensagem JSON por linha):
- *   {"type":"list","videos":[...],"pending":N}   → imediatamente, com a listagem rápida
- *   {"type":"track","id":"<id original>","video":{...}} → cada faixa conforme os metadados chegam
- *   {"type":"done"}
- * Se o cliente desconectar, as consultas ao yt-dlp em andamento são canceladas.
- */
-app.post("/api/playlist", limiter.middleware, async (req: Request, res: Response, next: NextFunction) => {
+/** Cancela o trabalho em andamento (yt-dlp, consultas pelo proxy) se o cliente desconectar. */
+function abortOnClose(res: Response): AbortSignal {
     const abort = new AbortController();
     res.on("close", () => {
         if (!res.writableFinished) abort.abort();
     });
+    return abort.signal;
+}
 
+/** Começa uma resposta NDJSON (uma mensagem JSON por linha) e devolve a função que envia cada mensagem. */
+function startNdjson(res: Response): (msg: unknown) => void {
+    res.writeHead(200, {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+    });
+    return (msg) => {
+        if (!res.writableEnded) res.write(JSON.stringify(msg) + "\n");
+    };
+}
+
+/**
+ * Lista a playlist (NDJSON), só com o que a listagem rápida traz:
+ *   {"type":"list","videos":[...],"pending":0}
+ *   {"type":"done"}
+ * Faixas com metadataSource "basic" podem ser completadas em /api/metadata.
+ */
+app.post("/api/playlist", limiter.middleware, async (req: Request, res: Response, next: NextFunction) => {
+    const signal = abortOnClose(res);
     let videos;
     try {
         const url = parseYoutubeUrl(req.body?.url);
-        videos = await listPlaylist(url, abort.signal);
+        videos = await listPlaylist(url, signal);
     } catch (err) {
         return next(err);
     }
-    if (abort.signal.aborted) return;
+    if (signal.aborted) return;
     if (videos.length === 0) {
         return res.status(404).json({
             error: "Nenhuma música encontrada. Verifique se a URL está correta e se a playlist é pública ou não listada.",
         });
     }
 
-    res.writeHead(200, {
-        "Content-Type": "application/x-ndjson; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        "X-Accel-Buffering": "no",
-    });
-    const send = (msg: unknown) => {
-        if (!res.writableEnded) res.write(JSON.stringify(msg) + "\n");
-    };
+    const send = startNdjson(res);
+    send({ type: "list", videos, pending: 0 });
+    send({ type: "done" });
+    res.end();
+});
 
-    const pending = videos.filter((v) => v.metadataSource === "pending").length;
-    send({ type: "list", videos, pending });
-
+/**
+ * Busca detalhada (artista, título e álbum oficiais) só das faixas pedidas — as que o usuário selecionou.
+ *   {"type":"track","id":"<id original>","video":{...}} → cada faixa conforme fica pronta
+ *   {"type":"done"}
+ */
+app.post("/api/metadata", metadataLimiter.middleware, async (req: Request, res: Response, next: NextFunction) => {
+    const signal = abortOnClose(res);
+    let ids: string[];
     try {
-        await enrichPlaylist(videos, (id, video) => send({ type: "track", id, video }), abort.signal);
+        ids = parseMetadataRequest(req.body);
+    } catch (err) {
+        return next(err);
+    }
+
+    const send = startNdjson(res);
+    try {
+        await lookupMetadata(ids, (id, video) => send({ type: "track", id, video }), signal);
         send({ type: "done" });
     } catch (err) {
         console.error("[metadata]", err);

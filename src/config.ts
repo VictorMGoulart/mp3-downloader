@@ -161,7 +161,7 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             poToken: str(env, "YTDLP_PO_TOKEN"),
             /** Argumentos extras repassados a toda chamada do yt-dlp. */
             extraArgs: splitArgs(str(env, "YTDLP_EXTRA_ARGS")),
-            /** Busca metadados do YouTube Music (artista/faixa/álbum) de cada faixa: 1–2 chamadas ao yt-dlp por faixa. */
+            /** Busca detalhada (artista/faixa/álbum) das faixas selecionadas: YouTube Music primeiro, yt-dlp só se faltar. */
             topicLookup: bool(env, "YTDLP_TOPIC_LOOKUP", true),
             /** Faixa indisponível: usa o vídeo equivalente que o YouTube Music tocaria no lugar. */
             musicFallback: bool(env, "YTMUSIC_FALLBACK", true),

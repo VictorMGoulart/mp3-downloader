@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
     subscribeProgress: vi.fn(),
     startDownload: vi.fn(),
     streamPlaylist: vi.fn(),
+    fetchMetadata: vi.fn(),
     discardDownload: vi.fn(),
     isZipAvailable: vi.fn(),
     triggerBrowserDownload: vi.fn(),
@@ -21,6 +22,7 @@ vi.mock("./api", async (importOriginal) => {
         subscribeProgress: api.subscribeProgress,
         startDownload: api.startDownload,
         streamPlaylist: api.streamPlaylist,
+        fetchMetadata: api.fetchMetadata,
         discardDownload: api.discardDownload,
         isZipAvailable: api.isZipAvailable,
         triggerBrowserDownload: api.triggerBrowserDownload,
@@ -137,6 +139,74 @@ describe("App", () => {
 
         await user.click(screen.getByRole("button", { name: "Tentar de novo a que falhou" }));
         expect(api.startDownload).toHaveBeenLastCalledWith([expect.objectContaining({ id: "b" })], "Minha Mix");
+    });
+
+    describe("busca detalhada", () => {
+        type Lookup = { ids: string[]; onTrack: (id: string, v: ReturnType<typeof makeVideo>) => void; signal: AbortSignal; end: () => void };
+        let lookups: Lookup[];
+        const many = Array.from({ length: 45 }, (_, i) => makeVideo(`v${i}`, { metadataSource: "basic" }));
+        const listWith = (list: typeof videos) =>
+            api.streamPlaylist.mockImplementation(async (_url: string, h: { onList: (v: typeof videos, p: number, t?: string) => void }) => {
+                h.onList(list, 0, "Minha Mix");
+            });
+        const resolve = (l: Lookup) =>
+            act(async () => {
+                for (const id of l.ids) l.onTrack(id, makeVideo(id, { metadataSource: "youtube-music" }));
+                l.end();
+            });
+        const button = () => screen.getByRole("button", { name: /^(baixar|aguardando metadados…)$/i });
+
+        beforeEach(() => {
+            lookups = [];
+            api.fetchMetadata.mockImplementation(
+                (ids: string[], onTrack: Lookup["onTrack"], signal: AbortSignal) =>
+                    new Promise<void>((end) => {
+                        signal.addEventListener("abort", () => end());
+                        lookups.push({ ids, onTrack, signal, end });
+                    })
+            );
+        });
+
+        it("só busca as selecionadas incompletas; desmarcar a pendente libera o download e cancela a busca", async () => {
+            listWith([makeVideo("a", { title: "Alpha", metadataSource: "youtube-music" }), makeVideo("b", { title: "Beta", metadataSource: "basic" })]);
+            const user = userEvent.setup();
+            render(<App />);
+            await loadList(user);
+            expect(button()).toBeDisabled();
+            await waitFor(() => expect(lookups.map((l) => l.ids)).toEqual([["b"]]));
+
+            await user.click(screen.getByRole("checkbox", { name: "Selecionar Beta" }));
+            expect(button()).toBeEnabled();
+            await waitFor(() => expect(lookups[0].signal.aborted).toBe(true));
+            await user.click(button());
+            expect(api.startDownload).toHaveBeenCalledWith([expect.objectContaining({ id: "a" })], "Minha Mix");
+        });
+
+        it("divide em lotes e pede todos, mesmo quando um lote inteiro é resolvido", async () => {
+            listWith(many);
+            const user = userEvent.setup();
+            render(<App />);
+            await loadList(user);
+            await waitFor(() => expect(lookups).toHaveLength(2));
+            await resolve(lookups[0]);
+            await waitFor(() => expect(lookups).toHaveLength(3));
+            expect(lookups.flatMap((l) => l.ids)).toEqual(many.map((v) => v.id));
+            await resolve(lookups[1]);
+            expect(button()).toBeDisabled();
+            await resolve(lookups[2]);
+            expect(button()).toBeEnabled();
+        });
+
+        it("se a busca falhar, libera o download com os dados da listagem e não insiste", async () => {
+            listWith([makeVideo("b", { title: "Beta", metadataSource: "basic" })]);
+            api.fetchMetadata.mockRejectedValue(new ApiError("limite", 429));
+            const user = userEvent.setup();
+            render(<App />);
+            await loadList(user);
+            await waitFor(() => expect(button()).toBeEnabled());
+            await new Promise((r) => setTimeout(r, 700));
+            expect(api.fetchMetadata).toHaveBeenCalledTimes(1);
+        });
     });
 
     it("cancelar descarta o job no servidor", async () => {

@@ -7,6 +7,7 @@ import {
     parseYoutubeUrl,
     safeFilename,
     truncateUtf8,
+    parseMetadataRequest,
 } from "./validation";
 
 describe("parseYoutubeUrl", () => {
@@ -134,5 +135,14 @@ describe("parseDurationText", () => {
     it("vai para o item do download", () => {
         const { items } = parseDownloadRequest({ videos: [{ id: "dQw4w9WgXcQ", title: "T", author: "A", duration: "25:00" }] });
         expect(items[0].durationSeconds).toBe(1500);
+    });
+});
+
+describe("parseMetadataRequest", () => {
+    it("aceita IDs válidos sem repetir e recusa o resto", () => {
+        expect(parseMetadataRequest({ ids: ["dQw4w9WgXcQ", "dQw4w9WgXcQ"] })).toEqual(["dQw4w9WgXcQ"]);
+        for (const body of [undefined, {}, { ids: [] }, { ids: ["--exec"] }, { ids: Array(26).fill("dQw4w9WgXcQ") }]) {
+            expect(() => parseMetadataRequest(body)).toThrow(ValidationError);
+        }
     });
 });
