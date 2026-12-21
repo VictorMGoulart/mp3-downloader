@@ -144,6 +144,15 @@ function setSource(state: TracksState, ids: string[], from: Video["metadataSourc
     return { ...state, videos: state.videos.map((v) => (affected(v) ? { ...v, metadataSource: to } : v)) };
 }
 
+/**
+ * Muda a seleção. Marcar uma faixa sem dados oficiais ("inferido") pede a busca de novo:
+ * é o gesto de quem quer esses dados. A seleção automática ao carregar a lista não passa por aqui.
+ */
+function select(state: TracksState, selected: ReadonlySet<string>): TracksState {
+    const added = [...selected].filter((id) => !state.selected.has(id));
+    return { ...setSource(state, added, "title", "basic"), selected };
+}
+
 export function selectedVideos(state: TracksState): Video[] {
     return state.videos.filter((v) => state.selected.has(v.id));
 }
@@ -209,7 +218,7 @@ export function tracksReducer(state: TracksState, action: TracksAction): TracksS
             const checked = action.checked ?? !selected.has(action.id);
             if (checked) selected.add(action.id);
             else selected.delete(action.id);
-            return { ...state, selected };
+            return select(state, selected);
         }
 
         case "setRange": {
@@ -220,23 +229,23 @@ export function tracksReducer(state: TracksState, action: TracksAction): TracksS
                 if (action.checked) selected.add(id);
                 else selected.delete(id);
             }
-            return { ...state, selected };
+            return select(state, selected);
         }
 
         case "selectVisible": {
             const selected = new Set(state.selected);
             for (const v of visibleTracks(state)) selected.add(v.id);
-            return { ...state, selected };
+            return select(state, selected);
         }
 
         case "deselectVisible": {
             const selected = new Set(state.selected);
             for (const v of visibleTracks(state)) selected.delete(v.id);
-            return { ...state, selected };
+            return select(state, selected);
         }
 
         case "selectNew":
-            return { ...state, selected: newIds(state.videos, state.history) };
+            return select(state, newIds(state.videos, state.history));
 
         case "deselectAll":
             return { ...state, selected: new Set() };

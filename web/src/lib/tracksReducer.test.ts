@@ -307,6 +307,18 @@ describe("tracksReducer", () => {
             expect(s.videos.map((v) => v.metadataSource)).toEqual(["basic", "title", "youtube-music"]);
         });
 
+        it("marcar uma faixa sem dados oficiais pede a busca de novo; carregar a lista, não", () => {
+            const list = ["a", "c", "d"].map((id) => makeVideo(id, { metadataSource: id === "d" ? "youtube-music" : "title" }));
+            const sources = (x: TracksState) => x.videos.map((v) => v.metadataSource);
+            const loaded = run({ type: "loaded", videos: list });
+            expect(sources(loaded)).toEqual(["title", "title", "youtube-music"]);
+            const off = tracksReducer(loaded, { type: "toggle", id: "a", checked: false });
+            expect(sources(off)).toEqual(["title", "title", "youtube-music"]);
+            expect(sources(tracksReducer(off, { type: "toggle", id: "a" }))).toEqual(["basic", "title", "youtube-music"]);
+            const none = tracksReducer(loaded, { type: "deselectAll" });
+            expect(sources(tracksReducer(none, { type: "selectVisible" }))).toEqual(["basic", "basic", "youtube-music"]);
+        });
+
         it("busca detalhada: basic → pending → resolvida, inferida ou de volta a basic se interrompida", () => {
             const basic = ["a", "c", "d"].map((id) => makeVideo(id, { metadataSource: "basic" }));
             const s = run(
