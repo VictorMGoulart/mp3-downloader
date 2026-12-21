@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ musicNext: vi.fn(), runYtDlp: vi.fn() }));
-vi.mock("./ytmusic", () => ({ musicNext: mocks.musicNext }));
+const mocks = vi.hoisted(() => ({ musicNext: vi.fn(), musicSearch: vi.fn(), runYtDlp: vi.fn() }));
+vi.mock("./ytmusic", () => ({ musicNext: mocks.musicNext, musicSearch: mocks.musicSearch }));
 vi.mock("./ytdlp", async (importOriginal) => ({
     ...(await importOriginal<typeof import("./ytdlp")>()),
     runYtDlp: mocks.runYtDlp,
@@ -20,6 +20,7 @@ beforeEach(() => {
     runs = [];
     outputs = [];
     mocks.musicNext.mockResolvedValue(null);
+    mocks.musicSearch.mockResolvedValue([]);
     mocks.runYtDlp.mockImplementation(async (args: string[], opts: { onStdoutLine?: (l: string) => void }) => {
         runs.push(args.slice(args.indexOf("--") + 1));
         for (const item of outputs.shift() ?? []) opts.onStdoutLine?.(JSON.stringify(item));
@@ -65,31 +66,45 @@ describe("lookupMetadata", () => {
     it("faixa oficial: uma consulta leve, sem yt-dlp; na segunda vez vem do cache", async () => {
         const id = newId();
         await list({ id, title: "Song (Deluxe)", channel: "A" });
-        mocks.musicNext.mockResolvedValue({ videoId: id, title: "Song (Deluxe)", artist: "A & B", mainArtist: "A", album: "Alb" });
+        mocks.musicNext.mockResolvedValue({ videoId: id, title: "Song (Deluxe)", artist: "A & B", artists: ["A", "B"], album: "Alb" });
         expect((await lookup(id))[id]).toMatchObject({ author: "A", title: "Song", rawAlbum: "Alb", metadataSource: "youtube-music" });
         expect((await lookup(id))[id].rawAlbum).toBe("Alb");
         expect(mocks.musicNext).toHaveBeenCalledTimes(1);
         expect(runs).toEqual([]);
     });
 
-    it("vídeo conhecido sem álbum: vai direto para a busca, sem extrair a página do vídeo", async () => {
+    const official = (videoId: string) => ({ videoId, title: "Song", artist: "Banda", artists: ["Banda"], album: "Alb", durationSeconds: 225 });
+
+    it("clipe: acha a versão oficial pela busca leve e troca o áudio", async () => {
         const id = newId();
-        await list({ id, title: "Banda - Song", channel: "Canal" });
-        mocks.musicNext.mockResolvedValue({ videoId: id, title: "Banda - Song", artist: "Canal", mainArtist: "Canal" });
-        const query = 'Banda Song "Provided to YouTube"';
-        outputs.push([{ id: newId(), playlist: query, artists: ["Banda"], track: "Song", album: "Alb" }]);
-        expect((await lookup(id))[id]).toMatchObject({ id, rawAlbum: "Alb", metadataSource: "youtube-music" });
-        expect(runs).toEqual([[`ytsearch1:${query}`]]);
+        const studio = newId();
+        await list({ id, title: "Banda - Song (Official Video)", channel: "Canal" });
+        mocks.musicNext.mockResolvedValue({ videoId: id, title: "Banda - Song", artist: "Canal", artists: ["Canal"] });
+        mocks.musicSearch.mockResolvedValue([{ ...official(newId()), title: "Outra" }, official(studio)]);
+        expect((await lookup(id))[id]).toMatchObject({ id: studio, originalId: id, rawAlbum: "Alb", duration: "3:45", metadataSource: "youtube-music" });
+        expect(mocks.musicSearch).toHaveBeenCalledWith("Banda Song", undefined);
+        expect(runs).toEqual([]);
     });
 
-    it("YouTube Music fora do ar: para de tentar e usa o yt-dlp", async () => {
-        const ids = Array.from({ length: 12 }, newId);
-        await list(...ids.map((id) => ({ id, title: "A - Song", channel: "Canal" })));
-        outputs.push(ids.map((id) => ({ id, artists: ["A"], track: "Song", album: "Alb" })));
-        const out = await lookup(...ids);
-        expect(Object.keys(out)).toHaveLength(12);
-        expect(mocks.musicNext.mock.calls.length).toBeLessThan(12);
-        expect(runs).toHaveLength(1);
+    it("não encontrada: fica 'title', a listagem usa o cache e um novo pedido busca de novo", async () => {
+        const id = newId();
+        const item = { id, title: "Banda - Song", channel: "Canal" };
+        await list(item);
+        expect((await lookup(id))[id]).toMatchObject({ author: "Banda", title: "Song", metadataSource: "title" });
+        expect((await list(item))[0].metadataSource).toBe("title");
+        mocks.musicSearch.mockResolvedValue([official(newId())]);
+        expect((await lookup(id))[id]).toMatchObject({ id, rawAlbum: "Alb", metadataSource: "youtube-music" });
+    });
+
+    it("YouTube Music fora do ar: desiste logo, sem yt-dlp e sem guardar em cache", async () => {
+        const items = Array.from({ length: 20 }, () => ({ id: newId(), title: "Banda - Song", channel: "Canal" }));
+        await list(...items);
+        mocks.musicSearch.mockResolvedValue(null);
+        const out = await lookup(...items.map((i) => i.id));
+        expect(Object.values(out).map((v) => v.metadataSource)).toEqual(Array(20).fill("title"));
+        expect(mocks.musicSearch.mock.calls.length).toBeLessThan(10);
+        expect(runs).toEqual([]);
+        expect((await list(...items))[0].metadataSource).toBe("basic");
     });
 
     it("ignora IDs que não foram listados", async () => {

@@ -161,14 +161,13 @@ export function buildConfig(env: Env = process.env, cwd = process.cwd()) {
             poToken: str(env, "YTDLP_PO_TOKEN"),
             /** Argumentos extras repassados a toda chamada do yt-dlp. */
             extraArgs: splitArgs(str(env, "YTDLP_EXTRA_ARGS")),
-            /** Busca detalhada (artista/faixa/álbum) das faixas selecionadas: YouTube Music primeiro, yt-dlp só se faltar. */
+            /** Busca detalhada (artista/faixa/álbum) das faixas selecionadas no YouTube Music. Exige YTMUSIC_FALLBACK ligado. */
             topicLookup: bool(env, "YTDLP_TOPIC_LOOKUP", true),
             /** Faixa indisponível: usa o vídeo equivalente que o YouTube Music tocaria no lugar. */
             musicFallback: bool(env, "YTMUSIC_FALLBACK", true),
+            /** Vagas do yt-dlp para listagens e busca de versões equivalentes (além de uma fixa). */
             topicLookupConcurrency: int(env, "YTDLP_TOPIC_LOOKUP_CONCURRENCY", 4, { min: 1, max: 16 }),
             topicLookupTimeoutMs: int(env, "YTDLP_TOPIC_LOOKUP_TIMEOUT_MS", 15000, { min: 1000 }),
-            /** Faixas por processo do yt-dlp na busca de metadados (evita ~1,5 s de inicialização por faixa). */
-            metadataBatchSize: int(env, "YTDLP_METADATA_BATCH_SIZE", 15, { min: 1, max: 50 }),
             /** Cache de metadados por vídeo, em memória. */
             metadataCacheSize: int(env, "METADATA_CACHE_SIZE", 5000, { min: 0 }),
             metadataCacheTtlHours: int(env, "METADATA_CACHE_TTL_HOURS", 24, { min: 1 }),

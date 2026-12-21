@@ -197,6 +197,12 @@ export function App() {
         [state.videos, state.selected]
     );
 
+    /** Selecionadas sem dados oficiais ("inferido"): dá para buscar de novo pelo menu. */
+    const inferredSelected = useMemo(
+        () => state.videos.filter((v) => state.selected.has(v.id) && v.metadataSource === "title").length,
+        [state.videos, state.selected]
+    );
+
     // --- Título da aba e anúncios para leitor de tela ---
     useEffect(() => {
         if (!job || !jobRunning) {
@@ -546,6 +552,11 @@ export function App() {
             label: `Desmarcar possivelmente baixadas${similarSelected.length ? ` (${similarSelected.length})` : ""}`,
             disabled: similarSelected.length === 0,
             onSelect: () => dispatch({ type: "setRange", ids: similarSelected, checked: false }),
+        },
+        {
+            label: `Buscar dados de novo${inferredSelected ? ` (${inferredSelected})` : ""}`,
+            disabled: inferredSelected === 0,
+            onSelect: () => dispatch({ type: "retryLookup" }),
         },
         {
             label: "Marcar selecionadas como baixadas",

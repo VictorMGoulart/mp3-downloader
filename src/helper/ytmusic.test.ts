@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ProxyAgent } from "undici";
-import { parseNextResponse, proxyAgentFor } from "./ytmusic";
+import { parseNextResponse, parseSearchResponse, proxyAgentFor } from "./ytmusic";
 
 const albumRun = (text: string) => ({
     text,
@@ -26,7 +26,7 @@ describe("parseNextResponse", () => {
             videoId: "Smmua48ORw4",
             title: "Where Are We Now?",
             artist: "American Football",
-            mainArtist: "American Football",
+            artists: ["American Football"],
             album: "American Football (LP2)",
         });
     });
@@ -37,7 +37,7 @@ describe("parseNextResponse", () => {
             title: { runs: [{ text: "T" }] },
             longBylineText: { runs: [{ text: "Simon & Garfunkel" }, { text: " & " }, { text: "B" }, { text: " • " }, albumRun("Alb")] },
         });
-        expect(parseNextResponse(json)).toMatchObject({ artist: "Simon & Garfunkel & B", mainArtist: "Simon & Garfunkel" });
+        expect(parseNextResponse(json)).toMatchObject({ artist: "Simon & Garfunkel & B", artists: ["Simon & Garfunkel"] });
     });
 
     it("sem link de álbum, não inventa álbum (vídeo comum: canal • views)", () => {
@@ -63,6 +63,42 @@ describe("parseNextResponse", () => {
         expect(parseNextResponse(null)).toBeNull();
         expect(parseNextResponse(response({ videoId: "x", title: { runs: [{ text: "T" }] }, longBylineText: { runs: [{ text: "A" }] } }))).toBeNull();
         expect(parseNextResponse(response({ videoId: "Smmua48ORw4", title: { runs: [] }, longBylineText: { runs: [] } }))).toBeNull();
+    });
+});
+
+describe("parseSearchResponse", () => {
+    const run = (text: string, page?: string) => ({
+        text,
+        ...(page && {
+            navigationEndpoint: {
+                browseEndpoint: { browseEndpointContextSupportedConfigs: { browseEndpointContextMusicConfig: { pageType: `MUSIC_PAGE_TYPE_${page}` } } },
+            },
+        }),
+    });
+    const song = (videoId: string, details: object[]) => ({
+        musicResponsiveListItemRenderer: {
+            playlistItemData: { videoId },
+            flexColumns: [[{ text: "Song" }], details, [{ text: "1M plays" }]].map((runs) => ({
+                musicResponsiveListItemFlexColumnRenderer: { text: { runs } },
+            })),
+        },
+    });
+    const sep = { text: " • " };
+
+    it("extrai artistas, álbum e duração", () => {
+        const json = { contents: [{ musicShelfRenderer: { contents: [
+            song("Smmua48ORw4", [run("A", "ARTIST"), { text: " & " }, run("B", "ARTIST"), sep, run("Alb", "ALBUM"), sep, run("3:45")]),
+            song("dQw4w9WgXcQ", [run("Sem Página"), sep, run("Alb 2", "ALBUM"), sep, run("1:02:03")]),
+        ] } }] };
+        expect(parseSearchResponse(json)).toEqual([
+            { videoId: "Smmua48ORw4", title: "Song", artist: "A, B", artists: ["A", "B"], album: "Alb", durationSeconds: 225 },
+            { videoId: "dQw4w9WgXcQ", title: "Song", artist: "Sem Página", artists: ["Sem Página"], album: "Alb 2", durationSeconds: 3723 },
+        ]);
+    });
+
+    it("ignora itens sem álbum ou com ID inválido, e respostas vazias", () => {
+        expect(parseSearchResponse({ a: [song("dQw4w9WgXcQ", [run("A", "ARTIST")]), song("x", [run("A", "ARTIST"), run("Alb", "ALBUM")])] })).toEqual([]);
+        expect(parseSearchResponse(null)).toEqual([]);
     });
 });
 
