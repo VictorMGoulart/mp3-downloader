@@ -1,7 +1,7 @@
 # Imagens base fixadas por digest (o Dependabot atualiza tag + digest juntos).
 # Deno 2.9.9: runtime JS que o yt-dlp usa nos desafios do YouTube. O digest garante o binário
 # (substitui o antigo "curl https://deno.land/install.sh | sh", sem verificação).
-FROM denoland/deno:bin-2.9.9@sha256:74bca2de49326b26819757c96ba4f88a1dc38e4e63e02793a34891a5f5e704b9 AS deno
+FROM denoland/deno:bin-2.9.10@sha256:dcadea25f8b10026c9242f00d966e51563ef3adaee5d25cc9d2ae416835980c6 AS deno
 
 # ---------- Build (frontend + backend) ----------
 FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
